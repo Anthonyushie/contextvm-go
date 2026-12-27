@@ -51,6 +51,13 @@ const (
 // initialize handshake. It is also the newest one the TypeScript SDK speaks.
 const StatelessProtocolVersion = "2025-11-25"
 
+// EmulatedInitializeResult is what a stateless client takes as the result of initialize,
+// instead of asking the server. The TypeScript SDK uses the same one.
+const EmulatedInitializeResult = `{"protocolVersion":"` + StatelessProtocolVersion + `",` +
+	`"serverInfo":{"name":"Emulated-Stateless-Server","version":"1.0.0"},` +
+	`"capabilities":{"tools":{"listChanged":true},"prompts":{"listChanged":true},` +
+	`"resources":{"subscribe":true,"listChanged":true}}}`
+
 // PerRequestProtocolVersion is the first MCP version without an initialize
 // handshake: every request names its protocol version itself, in _meta.
 const PerRequestProtocolVersion = "2026-07-28"

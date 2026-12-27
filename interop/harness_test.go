@@ -192,9 +192,9 @@ func startTSServer(t *testing.T, s settings) nostr.PubKey {
 }
 
 // connectGoClient connects an MCP client with a new key to server through our
-// ClientTransport. The session closes when the test ends. The pool shows what the
-// client sent and received.
-func connectGoClient(t *testing.T, server nostr.PubKey, s settings) (*mcp.ClientSession, *recordingPool) {
+// ClientTransport, which it returns too. The session closes when the test ends. The
+// pool shows what the client sent and received.
+func connectGoClient(t *testing.T, server nostr.PubKey, s settings, stateless bool) (*mcp.ClientSession, *transport.ClientTransport, *recordingPool) {
 	t.Helper()
 	key, err := signer.New(t.Context(), signer.Generate().SecretHex, nil)
 	if err != nil {
@@ -209,6 +209,7 @@ func connectGoClient(t *testing.T, server nostr.PubKey, s settings) (*mcp.Client
 		ServerPubKey: server,
 		Encryption:   s.mode,
 		GiftWrap:     s.wrap,
+		Stateless:    stateless,
 	})
 	if err != nil {
 		t.Fatalf("NewClientTransport: %v", err)
@@ -219,7 +220,7 @@ func connectGoClient(t *testing.T, server nostr.PubKey, s settings) (*mcp.Client
 		t.Fatalf("Connect: %v", err)
 	}
 	t.Cleanup(func() { session.Close() })
-	return session, pool
+	return session, clientTransport, pool
 }
 
 // callTool calls a tool and returns its result, which must be one text.

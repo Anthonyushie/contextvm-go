@@ -45,7 +45,6 @@ type ClientOptions struct {
 	ServerPubKey nostr.PubKey
 	Encryption   core.EncryptionMode // unless disabled, everything we send is encrypted; default core.EncryptionOptional
 	GiftWrap     core.GiftWrapMode   // default core.GiftWrapOptional
-	Stateless    bool                // not built yet, must be false
 	Timeout      time.Duration       // how long to try to send a message, and then to wait for its response; default core.Timeout
 	Logger       *slog.Logger        // default slog.Default()
 
@@ -53,12 +52,19 @@ type ClientOptions struct {
 	// it, we learn what the server supports from its first message. Only EphemeralEncryption
 	// is used so far.
 	ServerCapabilities core.PeerCapabilities
+
+	// Stateless skips the MCP handshake: the connection answers initialize itself, like the
+	// TypeScript SDK. So connecting is faster, but it also succeeds when there is no server,
+	// and the MCP session has made-up server info. ServerInfo returns the real info once the
+	// server has sent its first message.
+	Stateless bool
 }
 
 // ClientTransport connects an MCP client to one ContextVM server.
 type ClientTransport struct {
 	opts ClientOptions
 	used atomic.Bool
+	conn atomic.Pointer[clientConn] // nil until Connect succeeds
 }
 
 var _ mcp.Transport = (*ClientTransport)(nil)
@@ -75,8 +81,6 @@ func NewClientTransport(opts ClientOptions) (*ClientTransport, error) {
 		return nil, errors.New("client transport: Relays is empty")
 	case opts.ServerPubKey == nostr.ZeroPK:
 		return nil, errors.New("client transport: ServerPubKey is missing")
-	case opts.Stateless:
-		return nil, errors.New("client transport: stateless mode is not supported yet")
 	}
 	opts.Relays = slices.Clone(opts.Relays)
 	if opts.Timeout <= 0 {
@@ -124,10 +128,21 @@ func (t *ClientTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 		pending:  make(map[string]pendingRequest),
 		requests: make(map[jsonrpc.ID]string),
 
-		serverEphemeral: t.opts.ServerCapabilities.EphemeralEncryption,
+		serverCapabilities: t.opts.ServerCapabilities,
 	}
+	t.conn.Store(c)
 	go c.readEvents(events)
 	return c, nil
+}
+
+// ServerInfo returns the same as the method of the connection. It is here because an
+// mcp.ClientSession does not give access to its connection.
+func (t *ClientTransport) ServerInfo() (core.ServerInfo, core.PeerCapabilities) {
+	c := t.conn.Load()
+	if c == nil {
+		return core.ServerInfo{}, t.opts.ServerCapabilities
+	}
+	return c.ServerInfo()
 }
 
 // clientConn is the connection to one server.
@@ -139,11 +154,12 @@ type clientConn struct {
 	opener  *opener
 	seen    *messageLog // messages from the server
 
-	mu               sync.Mutex
-	pending          map[string]pendingRequest // our requests, by event id
-	requests         map[jsonrpc.ID]string     // event ids of the server's requests
-	capabilitiesSent bool
-	serverEphemeral  bool // the server supports ephemeral gift wraps
+	mu                 sync.Mutex
+	pending            map[string]pendingRequest // our requests, by event id
+	requests           map[jsonrpc.ID]string     // event ids of the server's requests
+	capabilitiesSent   bool
+	serverInfo         core.ServerInfo
+	serverCapabilities core.PeerCapabilities
 }
 
 // pendingRequest is a request that has no response yet.
@@ -203,7 +219,20 @@ func (c *clientConn) Close() error {
 // session id: the server knows us by our public key.
 func (c *clientConn) SessionID() string { return "" }
 
+// ServerInfo returns what the server says about itself, and what it supports. We learn that
+// from the tags of its first message. Before, only ClientOptions.ServerCapabilities is known.
+func (c *clientConn) ServerInfo() (core.ServerInfo, core.PeerCapabilities) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.serverInfo, c.serverCapabilities
+}
+
 func (c *clientConn) send(ctx context.Context, msg jsonrpc.Message) error {
+	if c.opts.Stateless {
+		if answered, err := c.answerHandshake(ctx, msg); answered {
+			return err
+		}
+	}
 	content, err := core.EncodeContent(msg)
 	if err != nil {
 		return err
@@ -275,7 +304,7 @@ func (c *clientConn) handleEvent(evt nostr.Event) {
 		log.Debug("ignored a duplicate event")
 		return
 	}
-	c.learnCapabilities(evt)
+	c.learnServerInfo(evt)
 	msg, err := core.DecodeContent(evt.Content)
 	if err != nil {
 		log.Warn("dropped an invalid message", "error", err)
@@ -320,18 +349,20 @@ func (c *clientConn) wrapKind() int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.opts.GiftWrap.Kind(c.serverEphemeral, core.KindGiftWrap)
+	return c.opts.GiftWrap.Kind(c.serverCapabilities.EphemeralEncryption, core.KindGiftWrap)
 }
 
-// learnCapabilities remembers what the server says it supports. Normally only its
-// first message says so.
-func (c *clientConn) learnCapabilities(evt nostr.Event) {
-	if !capabilitiesIn(evt).EphemeralEncryption {
-		return
-	}
+// learnServerInfo remembers what the server says in the tags of evt. Normally only its
+// first message has such tags.
+func (c *clientConn) learnServerInfo(evt nostr.Event) {
+	info := core.LearnServerInfo(plainTags(evt))
+	capabilities := capabilitiesIn(evt)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.serverEphemeral = true
+	if c.serverInfo == (core.ServerInfo{}) {
+		c.serverInfo = info
+	}
+	c.serverCapabilities = c.serverCapabilities.Merge(capabilities)
 }
 
 // unsentCapabilityTags returns our capability tags until a request has carried them.

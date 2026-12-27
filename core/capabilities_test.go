@@ -34,6 +34,30 @@ func TestCapabilityTags(t *testing.T) {
 	}
 }
 
+func TestMergeCapabilities(t *testing.T) {
+	none := PeerCapabilities{}
+	all := PeerCapabilities{Encryption: true, EphemeralEncryption: true, OversizedTransfer: true, OpenStream: true}
+	some := PeerCapabilities{Encryption: true, OversizedTransfer: true}
+	rest := PeerCapabilities{EphemeralEncryption: true, OpenStream: true}
+	tests := []struct {
+		name       string
+		a, b, want PeerCapabilities
+	}{
+		{"nothing", none, none, none},
+		{"all and nothing", all, none, all},
+		{"nothing and all", none, all, all},
+		{"both have some", some, rest, all},
+		{"the same", some, some, some},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.a.Merge(tt.b); got != tt.want {
+				t.Errorf("Merge() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestLearnCapabilities(t *testing.T) {
 	tests := []struct {
 		name string

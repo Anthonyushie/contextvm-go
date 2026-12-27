@@ -176,7 +176,7 @@ func TestNewClientTransportChecksOptions(t *testing.T) {
 		{name: "no pool", change: func(o *ClientOptions) { o.Pool = nil }, wantErr: "Pool"},
 		{name: "no relays", change: func(o *ClientOptions) { o.Relays = nil }, wantErr: "Relays"},
 		{name: "no server", change: func(o *ClientOptions) { o.ServerPubKey = nostr.PubKey{} }, wantErr: "ServerPubKey"},
-		{name: "stateless", change: func(o *ClientOptions) { o.Stateless = true }, wantErr: "stateless"},
+		{name: "stateless", change: func(o *ClientOptions) { o.Stateless = true }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

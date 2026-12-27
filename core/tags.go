@@ -43,6 +43,16 @@ func ServerInfoTags(name, about, website, picture string) [][]string {
 // ServerInfo describes a server to its clients. Empty fields are not sent.
 type ServerInfo struct{ Name, About, Website, Picture string }
 
+// LearnServerInfo reads what a server says about itself from an event's tags.
+func LearnServerInfo(tags [][]string) ServerInfo {
+	return ServerInfo{
+		Name:    FirstTagValue(tags, TagName),
+		About:   FirstTagValue(tags, TagAbout),
+		Website: FirstTagValue(tags, TagWebsite),
+		Picture: FirstTagValue(tags, TagPicture),
+	}
+}
+
 // CommonTags returns the tags that a server puts on its first message to each client
 // and on its announcement: what it is, and what it supports.
 func CommonTags(info ServerInfo, mode EncryptionMode, wrapMode GiftWrapMode) [][]string {

@@ -138,3 +138,24 @@ func TestServerInfoTags(t *testing.T) {
 		})
 	}
 }
+
+func TestLearnServerInfo(t *testing.T) {
+	info := ServerInfo{Name: "My server", About: "Does things", Website: "https://example.com", Picture: "https://example.com/p.png"}
+	tests := []struct {
+		name string
+		tags [][]string
+		want ServerInfo
+	}{
+		{name: "no tags"},
+		{name: "what CommonTags sends", tags: CommonTags(info, EncryptionOptional, GiftWrapOptional), want: info},
+		{name: "other tags", tags: [][]string{{"p", "abc"}, {}, {"name"}, {"support_encryption"}}},
+		{name: "only a name", tags: [][]string{{"e", "abc"}, {"name", "My server"}, {"name", "Second"}}, want: ServerInfo{Name: "My server"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := LearnServerInfo(tt.tags); got != tt.want {
+				t.Errorf("LearnServerInfo() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}

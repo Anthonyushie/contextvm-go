@@ -1,0 +1,346 @@
+package transport
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/Anthonyushie/contextvm-go/core"
+	"github.com/Anthonyushie/contextvm-go/relay"
+	"github.com/Anthonyushie/contextvm-go/signer"
+)
+
+// inboundBuffer is how many messages can wait for Read.
+const inboundBuffer = 64
+
+// codeRequestTimeout is the code the TypeScript client uses when a request times
+// out. We only report it to our own caller and never send it.
+const codeRequestTimeout = -32001
+
+var (
+	// errReadClosed also matches io.EOF, which the MCP SDK takes as a normal close.
+	errReadClosed = fmt.Errorf("%w: %w", mcp.ErrConnectionClosed, io.EOF)
+
+	// errRejected makes the MCP SDK fail only the message we could not send. It
+	// recognizes the code -32005. Any other error from Write ends the session.
+	errRejected = &jsonrpc.Error{Code: -32005, Message: "message not sent"}
+)
+
+// ClientOptions configures a ClientTransport. Signer, Pool, Relays and
+// ServerPubKey are required.
+type ClientOptions struct {
+	Signer       nostr.Keyer
+	Pool         relay.Pool
+	Relays       []string
+	ServerPubKey nostr.PubKey
+	Encryption   core.EncryptionMode // must be core.EncryptionDisabled until encryption is built
+	GiftWrap     core.GiftWrapMode
+	Stateless    bool          // not built yet, must be false
+	Timeout      time.Duration // how long to wait for each response, default core.Timeout
+	Logger       *slog.Logger  // default slog.Default()
+}
+
+// ClientTransport connects an MCP client to one ContextVM server.
+type ClientTransport struct {
+	opts ClientOptions
+	used atomic.Bool
+}
+
+var _ mcp.Transport = (*ClientTransport)(nil)
+
+// NewClientTransport checks opts and returns a transport for one connection. It
+// does not close opts.Pool, so several transports can share a pool.
+func NewClientTransport(opts ClientOptions) (*ClientTransport, error) {
+	switch {
+	case opts.Signer == nil:
+		return nil, errors.New("client transport: Signer is missing")
+	case opts.Pool == nil:
+		return nil, errors.New("client transport: Pool is missing")
+	case len(opts.Relays) == 0:
+		return nil, errors.New("client transport: Relays is empty")
+	case opts.ServerPubKey == nostr.ZeroPK:
+		return nil, errors.New("client transport: ServerPubKey is missing")
+	case opts.Encryption != core.EncryptionDisabled:
+		return nil, fmt.Errorf("client transport: encryption mode %v is not supported yet, use disabled", opts.Encryption)
+	case opts.Stateless:
+		return nil, errors.New("client transport: stateless mode is not supported yet")
+	}
+	opts.Relays = slices.Clone(opts.Relays)
+	if opts.Timeout <= 0 {
+		opts.Timeout = core.Timeout
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	return &ClientTransport{opts: opts}, nil
+}
+
+// Connect implements mcp.Transport. It returns once the subscription is live. The
+// connection stays open after ctx ends, until it is closed.
+func (t *ClientTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	if t.used.Swap(true) {
+		return nil, errors.New("connecting: a ClientTransport can only connect once")
+	}
+	pubKey, err := t.opts.Signer.GetPublicKey(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("connecting: getting our public key: %w", err)
+	}
+
+	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, cancel) // until we are connected
+	events, err := t.opts.Pool.Subscribe(connCtx, t.opts.Relays, nostr.Filter{
+		Kinds: []nostr.Kind{core.KindMessage, core.KindGiftWrap, core.KindEphemeralGiftWrap},
+		Tags:  nostr.TagMap{core.TagPubKey: {pubKey.Hex()}},
+		Since: nostr.Now(),
+	})
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("connecting: %w", err)
+	}
+
+	c := &clientConn{
+		opts:     t.opts,
+		ctx:      connCtx,
+		cancel:   cancel,
+		inbound:  make(chan jsonrpc.Message, inboundBuffer),
+		seen:     relay.NewDedup(core.DedupSize),
+		pending:  make(map[string]pendingRequest),
+		requests: make(map[jsonrpc.ID]string),
+	}
+	go c.readEvents(events)
+	return c, nil
+}
+
+// clientConn is the connection to one server.
+type clientConn struct {
+	opts    ClientOptions
+	ctx     context.Context // ends when the connection closes
+	cancel  context.CancelFunc
+	inbound chan jsonrpc.Message
+	seen    *relay.Dedup
+
+	mu               sync.Mutex
+	pending          map[string]pendingRequest // our requests, by event id
+	requests         map[jsonrpc.ID]string     // event ids of the server's requests
+	capabilitiesSent bool
+}
+
+// pendingRequest is a request we sent that has no response yet.
+type pendingRequest struct {
+	id     jsonrpc.ID
+	expiry *time.Timer
+}
+
+// Read implements mcp.Connection.
+func (c *clientConn) Read(ctx context.Context) (jsonrpc.Message, error) {
+	select {
+	case msg := <-c.inbound:
+		return msg, nil
+	case <-c.ctx.Done():
+		return nil, errReadClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Write implements mcp.Connection. It returns once a relay has accepted msg.
+func (c *clientConn) Write(ctx context.Context, msg jsonrpc.Message) error {
+	if c.ctx.Err() != nil {
+		return mcp.ErrConnectionClosed
+	}
+	if err := c.send(ctx, msg); err != nil {
+		return fmt.Errorf("%w: %w", errRejected, err)
+	}
+	return nil
+}
+
+// Close implements mcp.Connection.
+func (c *clientConn) Close() error {
+	c.cancel()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, request := range c.pending {
+		request.expiry.Stop()
+	}
+	clear(c.pending)
+	return nil
+}
+
+// SessionID implements mcp.Connection. Like the SDK's stdio connection we have no
+// session id: the server knows us by our public key.
+func (c *clientConn) SessionID() string { return "" }
+
+func (c *clientConn) send(ctx context.Context, msg jsonrpc.Message) error {
+	content, err := core.EncodeContent(msg)
+	if err != nil {
+		return err
+	}
+
+	isRequest := core.IsRequest(msg)
+	var tags [][]string
+	if isRequest {
+		tags = c.unsentCapabilityTags()
+	}
+	if core.IsResponse(msg) {
+		requestEvent, ok := c.takeRequest(core.RequestID(msg))
+		if !ok {
+			return errors.New("the response does not answer a request from the server")
+		}
+		tags = [][]string{{core.TagEvent, requestEvent}}
+	}
+
+	template := core.NewMessageTemplate(c.opts.ServerPubKey.Hex(), content, tags...)
+	evt, err := signer.Sign(ctx, c.opts.Signer, template)
+	if err != nil {
+		return err
+	}
+	if !isRequest {
+		return c.opts.Pool.Publish(ctx, c.opts.Relays, evt)
+	}
+
+	// The response can arrive before Publish returns, so expect it from now on.
+	c.addPending(evt.ID.Hex(), core.RequestID(msg))
+	if err := c.opts.Pool.Publish(ctx, c.opts.Relays, evt); err != nil {
+		c.takePending(evt.ID.Hex())
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.capabilitiesSent = true
+	return nil
+}
+
+// readEvents handles incoming events until the subscription ends.
+func (c *clientConn) readEvents(events <-chan nostr.Event) {
+	defer c.Close() // also when the pool ended the subscription
+	for evt := range events {
+		c.handleEvent(evt)
+	}
+}
+
+// handleEvent passes the message in evt to Read, or drops it. The pool already
+// checked the event's id and signature.
+func (c *clientConn) handleEvent(evt nostr.Event) {
+	log := c.opts.Logger.With("event", evt.ID.Hex())
+	if evt.Kind != core.KindMessage {
+		log.Debug("ignored an encrypted event", "kind", int(evt.Kind))
+		return
+	}
+	if evt.PubKey != c.opts.ServerPubKey {
+		log.Debug("ignored an event that is not from the server", "pubkey", evt.PubKey.Hex())
+		return
+	}
+	if !c.seen.Add(evt.ID) {
+		log.Debug("ignored a duplicate event")
+		return
+	}
+	msg, err := core.DecodeContent(evt.Content)
+	if err != nil {
+		log.Warn("dropped an invalid message", "error", err)
+		return
+	}
+
+	var answers string // the event id of the request that evt belongs to
+	if tag := evt.Tags.Find(core.TagEvent); tag != nil {
+		answers = tag[1]
+	}
+	switch msg := msg.(type) {
+	case *jsonrpc.Response:
+		id, ok := c.takePending(answers)
+		if !ok {
+			log.Warn("dropped a response that matches no pending request", "request", answers)
+			return
+		}
+		msg.ID = id // the e tag decides which request this answers, not the id in the message
+	case *jsonrpc.Request:
+		if msg.ID.IsValid() {
+			c.addRequest(msg.ID, evt.ID.Hex())
+		} else if answers != "" && !c.isPending(answers) {
+			log.Warn("dropped a notification for an unknown request", "request", answers)
+			return
+		}
+	}
+	c.deliver(msg)
+}
+
+// deliver passes msg to Read, and waits while the buffer is full.
+func (c *clientConn) deliver(msg jsonrpc.Message) {
+	select {
+	case c.inbound <- msg:
+	case <-c.ctx.Done():
+	}
+}
+
+// unsentCapabilityTags returns our capability tags until a request has carried them.
+func (c *clientConn) unsentCapabilityTags() [][]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.capabilitiesSent {
+		return nil
+	}
+	return core.CapabilityTags(c.opts.Encryption, c.opts.GiftWrap)
+}
+
+// addPending records a request we are sending. If no response arrives in time, the
+// caller gets an error response instead of waiting forever.
+func (c *clientConn) addPending(eventID string, id jsonrpc.ID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	expiry := time.AfterFunc(c.opts.Timeout, func() {
+		if _, ok := c.takePending(eventID); ok {
+			c.deliver(&jsonrpc.Response{ID: id, Error: &jsonrpc.Error{
+				Code:    codeRequestTimeout,
+				Message: fmt.Sprintf("no response from the server within %v", c.opts.Timeout),
+			}})
+		}
+	})
+	c.pending[eventID] = pendingRequest{id: id, expiry: expiry}
+}
+
+// takePending removes a pending request and returns its JSON-RPC id.
+func (c *clientConn) takePending(eventID string) (jsonrpc.ID, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	request, ok := c.pending[eventID]
+	if ok {
+		request.expiry.Stop()
+		delete(c.pending, eventID)
+	}
+	return request.id, ok
+}
+
+func (c *clientConn) isPending(eventID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.pending[eventID]
+	return ok
+}
+
+// addRequest remembers which event carried a request from the server.
+func (c *clientConn) addRequest(id jsonrpc.ID, eventID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.requests[id] = eventID
+}
+
+// takeRequest removes a request from the server and returns its event id.
+func (c *clientConn) takeRequest(id jsonrpc.ID) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	eventID, ok := c.requests[id]
+	delete(c.requests, id)
+	return eventID, ok
+}

@@ -43,11 +43,16 @@ type ClientOptions struct {
 	Pool         relay.Pool
 	Relays       []string
 	ServerPubKey nostr.PubKey
-	Encryption   core.EncryptionMode // must be core.EncryptionDisabled until encryption is built
-	GiftWrap     core.GiftWrapMode
-	Stateless    bool          // not built yet, must be false
-	Timeout      time.Duration // how long to try to send a message, and then to wait for its response; default core.Timeout
-	Logger       *slog.Logger  // default slog.Default()
+	Encryption   core.EncryptionMode // unless disabled, everything we send is encrypted; default core.EncryptionOptional
+	GiftWrap     core.GiftWrapMode   // default core.GiftWrapOptional
+	Stateless    bool                // not built yet, must be false
+	Timeout      time.Duration       // how long to try to send a message, and then to wait for its response; default core.Timeout
+	Logger       *slog.Logger        // default slog.Default()
+
+	// ServerCapabilities is what the server's announcement says, if you have read it. Without
+	// it, we learn what the server supports from its first message. Only EphemeralEncryption
+	// is used so far.
+	ServerCapabilities core.PeerCapabilities
 }
 
 // ClientTransport connects an MCP client to one ContextVM server.
@@ -70,8 +75,6 @@ func NewClientTransport(opts ClientOptions) (*ClientTransport, error) {
 		return nil, errors.New("client transport: Relays is empty")
 	case opts.ServerPubKey == nostr.ZeroPK:
 		return nil, errors.New("client transport: ServerPubKey is missing")
-	case opts.Encryption != core.EncryptionDisabled:
-		return nil, fmt.Errorf("client transport: encryption mode %v is not supported yet, use disabled", opts.Encryption)
 	case opts.Stateless:
 		return nil, errors.New("client transport: stateless mode is not supported yet")
 	}
@@ -116,9 +119,12 @@ func (t *ClientTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 		ctx:      connCtx,
 		cancel:   cancel,
 		inbound:  make(chan jsonrpc.Message, inboundBuffer),
+		opener:   newOpener(t.opts.Signer, pubKey, t.opts.Encryption),
 		seen:     relay.NewDedup(core.DedupSize),
 		pending:  make(map[string]pendingRequest),
 		requests: make(map[jsonrpc.ID]string),
+
+		serverEphemeral: t.opts.ServerCapabilities.EphemeralEncryption,
 	}
 	go c.readEvents(events)
 	return c, nil
@@ -130,12 +136,14 @@ type clientConn struct {
 	ctx     context.Context // ends when the connection closes
 	cancel  context.CancelFunc
 	inbound chan jsonrpc.Message
-	seen    *relay.Dedup
+	opener  *opener
+	seen    *relay.Dedup // messages from the server
 
 	mu               sync.Mutex
 	pending          map[string]pendingRequest // our requests, by event id
 	requests         map[jsonrpc.ID]string     // event ids of the server's requests
 	capabilitiesSent bool
+	serverEphemeral  bool // the server supports ephemeral gift wraps
 }
 
 // pendingRequest is a request that has no response yet.
@@ -219,16 +227,21 @@ func (c *clientConn) send(ctx context.Context, msg jsonrpc.Message) error {
 	if err != nil {
 		return err
 	}
+	sealed, err := seal(evt, c.opts.ServerPubKey, c.wrapKind())
+	if err != nil {
+		return err
+	}
 	if !isRequest {
-		return c.opts.Pool.Publish(ctx, c.opts.Relays, evt)
+		return c.opts.Pool.Publish(ctx, c.opts.Relays, sealed)
 	}
 
 	// The response can arrive before a relay confirms the request, and some relays
-	// never confirm. So expect the response from now on, and let it end Publish.
+	// never confirm. So expect the response from now on, and let it end Publish. The
+	// response names evt, also when that is inside a gift wrap.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	c.addPending(evt.ID.Hex(), pendingRequest{id: core.RequestID(msg), stopPublish: cancel})
-	if err := c.opts.Pool.Publish(ctx, c.opts.Relays, evt); err != nil {
+	if err := c.opts.Pool.Publish(ctx, c.opts.Relays, sealed); err != nil {
 		if _, unanswered := c.takePending(evt.ID.Hex()); unanswered {
 			return err
 		}
@@ -249,10 +262,11 @@ func (c *clientConn) readEvents(events <-chan nostr.Event) {
 // checked the event's id and signature.
 func (c *clientConn) handleEvent(evt nostr.Event) {
 	log := c.opts.Logger.With("event", evt.ID.Hex())
-	if evt.Kind != core.KindMessage {
-		log.Debug("ignored an encrypted event", "kind", int(evt.Kind))
+	in, ok := c.opener.open(c.ctx, evt, log)
+	if !ok {
 		return
 	}
+	evt = in.event
 	if evt.PubKey != c.opts.ServerPubKey {
 		log.Debug("ignored an event that is not from the server", "pubkey", evt.PubKey.Hex())
 		return
@@ -261,6 +275,7 @@ func (c *clientConn) handleEvent(evt nostr.Event) {
 		log.Debug("ignored a duplicate event")
 		return
 	}
+	c.learnCapabilities(evt)
 	msg, err := core.DecodeContent(evt.Content)
 	if err != nil {
 		log.Warn("dropped an invalid message", "error", err)
@@ -296,6 +311,27 @@ func (c *clientConn) deliver(msg jsonrpc.Message) {
 	case c.inbound <- msg:
 	case <-c.ctx.Done():
 	}
+}
+
+// wrapKind returns the gift wrap kind for our next message, or plaintext.
+func (c *clientConn) wrapKind() int {
+	if c.opts.Encryption == core.EncryptionDisabled {
+		return plaintext
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.opts.GiftWrap.Kind(c.serverEphemeral, core.KindGiftWrap)
+}
+
+// learnCapabilities remembers what the server says it supports. Normally only its
+// first message says so.
+func (c *clientConn) learnCapabilities(evt nostr.Event) {
+	if !capabilitiesIn(evt).EphemeralEncryption {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.serverEphemeral = true
 }
 
 // unsentCapabilityTags returns our capability tags until a request has carried them.

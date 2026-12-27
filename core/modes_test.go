@@ -34,6 +34,46 @@ func TestEncryptionMode(t *testing.T) {
 	}
 }
 
+func TestEncryptionModeAccepts(t *testing.T) {
+	tests := []struct {
+		mode                 EncryptionMode
+		encrypted, plaintext bool
+	}{
+		{mode: EncryptionOptional, encrypted: true, plaintext: true},
+		{mode: EncryptionRequired, encrypted: true},
+		{mode: EncryptionDisabled, plaintext: true},
+	}
+	for _, tt := range tests {
+		if got := tt.mode.Accepts(true); got != tt.encrypted {
+			t.Errorf("%v accepts encrypted messages = %v, want %v", tt.mode, got, tt.encrypted)
+		}
+		if got := tt.mode.Accepts(false); got != tt.plaintext {
+			t.Errorf("%v accepts plaintext = %v, want %v", tt.mode, got, tt.plaintext)
+		}
+	}
+}
+
+func TestGiftWrapModeKind(t *testing.T) {
+	const persistent, ephemeral = KindGiftWrap, KindEphemeralGiftWrap
+	tests := []struct {
+		mode     GiftWrapMode
+		supports bool // the peer supports ephemeral gift wraps
+		fallback int
+		want     int
+	}{
+		{mode: GiftWrapOptional, fallback: persistent, want: persistent},
+		{mode: GiftWrapOptional, fallback: ephemeral, want: ephemeral},
+		{mode: GiftWrapOptional, supports: true, fallback: persistent, want: ephemeral},
+		{mode: GiftWrapEphemeral, fallback: persistent, want: ephemeral},
+		{mode: GiftWrapPersistent, supports: true, fallback: ephemeral, want: persistent},
+	}
+	for _, tt := range tests {
+		if got := tt.mode.Kind(tt.supports, tt.fallback); got != tt.want {
+			t.Errorf("%v.Kind(%v, %d) = %d, want %d", tt.mode, tt.supports, tt.fallback, got, tt.want)
+		}
+	}
+}
+
 func TestGiftWrapMode(t *testing.T) {
 	tests := []struct {
 		text    string

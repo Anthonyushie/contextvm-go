@@ -5,7 +5,9 @@
 //
 //   - The dispatcher is the goroutine that called Run. It alone reads events from the relays, and
 //     it alone opens, replaces, evicts and times out sessions. It never waits for a client or for a
-//     relay, so a slow client cannot delay the others. It ends when Run's context ends.
+//     relay, so a slow client cannot delay the others. It does wait for the signer to decrypt a gift
+//     wrap: that is quick with a local key, but a bunker (NIP-46) answers over a relay. It ends when
+//     Run's context ends.
 //   - One goroutine per session (runSession) connects the client to MCPServer or calls OnSession,
 //     and then waits. It ends after the client's connection closed.
 //   - One goroutine (sendRefusals) sends the errors that the dispatcher answers by itself. It ends
@@ -22,7 +24,9 @@
 //  2. Use. The dispatcher puts the client's messages in the connection's inbound channel, where Read
 //     finds them. Write publishes the messages of the MCP side. Its responses, and the progress of a
 //     request, carry an e tag with the id of the request's event. The client answers our own requests
-//     the same way, so its e tag tells which connection and which request a response is for.
+//     the same way, so its e tag tells which connection and which request a response is for. An
+//     encrypted request gets an encrypted response, and a plaintext request a plaintext one. Messages
+//     that belong to no request take the form of the client's latest message.
 //  3. Replace. The MCP SDK accepts initialize only once per session, so another initialize from the
 //     same public key opens a new session. The old one gets no more requests, and closes once it has
 //     tried to answer those it already had.
@@ -78,10 +82,10 @@ type ServerOptions struct {
 	OnSession func(ctx context.Context, client nostr.PubKey, t mcp.Transport, stateless bool) error
 
 	Info       ServerInfo
-	Encryption core.EncryptionMode // must be core.EncryptionDisabled until encryption is built
-	GiftWrap   core.GiftWrapMode
-	Allowed    []nostr.PubKey // empty means everyone
-	Announced  bool           // public server: answers clients that are not allowed with an error
+	Encryption core.EncryptionMode // which messages we accept; default core.EncryptionOptional
+	GiftWrap   core.GiftWrapMode   // default core.GiftWrapOptional
+	Allowed    []nostr.PubKey      // empty means everyone
+	Announced  bool                // public server: answers clients that are not allowed with an error
 
 	MaxSessions int           // when full, the session unused for longest closes; default core.MaxSessions
 	IdleTimeout time.Duration // closes a session without messages and open requests; default core.IdleTimeout
@@ -95,7 +99,8 @@ type Server struct {
 	allowed    map[nostr.PubKey]bool
 	commonTags [][]string // sent with the first message to each client
 	started    atomic.Bool
-	seen       *relay.Dedup
+	opener     *opener      // set by Run
+	seen       *relay.Dedup // messages from clients
 	refusals   chan refusal
 	running    sync.WaitGroup // every goroutine that Run started
 
@@ -106,8 +111,7 @@ type Server struct {
 
 // refusal is an error response that the dispatcher sends without a session.
 type refusal struct {
-	client  nostr.PubKey
-	eventID string
+	to      received
 	id      jsonrpc.ID
 	message string
 }
@@ -124,8 +128,6 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		return nil, errors.New("server: Relays is empty")
 	case opts.MCPServer == nil && opts.OnSession == nil:
 		return nil, errors.New("server: MCPServer or OnSession is required")
-	case opts.Encryption != core.EncryptionDisabled:
-		return nil, fmt.Errorf("server: encryption mode %v is not supported yet, use disabled", opts.Encryption)
 	}
 	opts.Relays = slices.Clone(opts.Relays)
 	if opts.MaxSessions <= 0 {
@@ -210,6 +212,7 @@ func (s *Server) subscribe(ctx context.Context) (<-chan nostr.Event, error) {
 	if err != nil {
 		return nil, fmt.Errorf("getting our public key: %w", err)
 	}
+	s.opener = newOpener(s.opts.Signer, pubKey, s.opts.Encryption)
 	events, err := s.opts.Pool.Subscribe(ctx, s.opts.Relays, nostr.Filter{
 		Kinds: []nostr.Kind{core.KindMessage, core.KindGiftWrap, core.KindEphemeralGiftWrap},
 		Tags:  nostr.TagMap{core.TagPubKey: {pubKey.Hex()}},
@@ -246,15 +249,17 @@ func (s *Server) dispatch(ctx context.Context, events <-chan nostr.Event) error 
 
 // handleEvent passes the message in evt to its sender's session, or drops it.
 func (s *Server) handleEvent(ctx context.Context, evt nostr.Event) {
-	log := s.opts.Logger.With("event", evt.ID.Hex(), "client", evt.PubKey.Hex())
-	if evt.Kind != core.KindMessage {
-		log.Debug("ignored an encrypted event", "kind", int(evt.Kind))
-		return
-	}
+	log := s.opts.Logger.With("event", evt.ID.Hex(), "pubkey", evt.PubKey.Hex())
 	if !evt.CheckID() || !evt.VerifySignature() {
 		log.Warn("dropped an event with a wrong id or signature")
 		return
 	}
+	in, ok := s.opener.open(ctx, evt, log)
+	if !ok {
+		return
+	}
+	evt = in.event
+	log = s.opts.Logger.With("event", evt.ID.Hex(), "client", evt.PubKey.Hex())
 	if !s.seen.Add(evt.ID) {
 		log.Debug("ignored a duplicate event")
 		return
@@ -267,32 +272,33 @@ func (s *Server) handleEvent(ctx context.Context, evt nostr.Event) {
 	if len(s.allowed) > 0 && !s.allowed[evt.PubKey] {
 		log.Warn("dropped a message from a client that is not allowed")
 		if s.opts.Announced {
-			s.refuse(evt, msg, "Unauthorized")
+			s.refuse(in, msg, "Unauthorized")
 		}
 		return
 	}
 
 	if response, ok := msg.(*jsonrpc.Response); ok {
-		s.handleResponse(evt, response)
+		s.handleResponse(in, response)
 		return
 	}
 	conn := s.connection(evt.PubKey)
 	if core.IsRequest(msg) && (conn == nil || core.Method(msg) == core.MethodInitialize) {
-		conn = s.openSession(ctx, evt.PubKey, needsState(msg))
+		conn = s.openSession(ctx, in, needsState(msg))
 	}
 	if conn == nil {
 		log.Debug("ignored a message that belongs to no session")
 		return
 	}
-	if err := conn.deliver(evt.ID.Hex(), msg); err != nil {
+	if err := conn.deliver(in, msg); err != nil {
 		log.Warn("dropped a message", "error", err)
-		s.refuse(evt, msg, "Server busy")
+		s.refuse(in, msg, "Server busy")
 	}
 }
 
 // handleResponse passes the client's response to the connection that sent the
 // request. That can be an old connection, which a new one has replaced.
-func (s *Server) handleResponse(evt nostr.Event, response *jsonrpc.Response) {
+func (s *Server) handleResponse(in received, response *jsonrpc.Response) {
+	evt := in.event
 	log := s.opts.Logger.With("event", evt.ID.Hex(), "client", evt.PubKey.Hex())
 	var answers string // the event id of our request
 	if tag := evt.Tags.Find(core.TagEvent); tag != nil {
@@ -310,7 +316,7 @@ func (s *Server) handleResponse(evt nostr.Event, response *jsonrpc.Response) {
 			continue
 		}
 		response.ID = id // the e tag decides which request this answers, not the id in the message
-		if err := conn.deliver(evt.ID.Hex(), response); err != nil {
+		if err := conn.deliver(in, response); err != nil {
 			log.Warn("dropped a message", "error", err)
 		}
 		return
@@ -329,8 +335,10 @@ func (s *Server) connection(client nostr.PubKey) *serverConn {
 	return conn
 }
 
-// openSession starts a new session for client, which replaces the one it has.
-func (s *Server) openSession(ctx context.Context, client nostr.PubKey, stateless bool) *serverConn {
+// openSession starts a new session for the client that sent first, which replaces the
+// one it has.
+func (s *Server) openSession(ctx context.Context, first received, stateless bool) *serverConn {
+	client := first.event.PubKey
 	connCtx, cancel := context.WithCancel(ctx)
 	conn := &serverConn{
 		server:   s,
@@ -341,6 +349,10 @@ func (s *Server) openSession(ctx context.Context, client nostr.PubKey, stateless
 		requests: make(map[jsonrpc.ID]*clientRequest),
 		pending:  make(map[string]pendingRequest),
 		lastUsed: time.Now(),
+
+		// Known from the start, because the MCP side may write before it reads.
+		wrapKind:        first.wrapKind,
+		clientEphemeral: capabilitiesIn(first.event).EphemeralEncryption,
 	}
 
 	s.mu.Lock()
@@ -431,14 +443,14 @@ func (s *Server) closeIdle() {
 }
 
 // refuse answers msg with an error, if it is a request. It never waits.
-func (s *Server) refuse(evt nostr.Event, msg jsonrpc.Message, message string) {
+func (s *Server) refuse(in received, msg jsonrpc.Message, message string) {
 	if !core.IsRequest(msg) {
 		return
 	}
 	select {
-	case s.refusals <- refusal{client: evt.PubKey, eventID: evt.ID.Hex(), id: core.RequestID(msg), message: message}:
+	case s.refusals <- refusal{to: in, id: core.RequestID(msg), message: message}:
 	default:
-		s.opts.Logger.Warn("too many refusals are waiting, dropped one", "client", evt.PubKey.Hex())
+		s.opts.Logger.Warn("too many refusals are waiting, dropped one", "client", in.event.PubKey.Hex())
 	}
 }
 
@@ -449,18 +461,29 @@ func (s *Server) sendRefusals(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case r := <-s.refusals:
+			client := r.to.event.PubKey
 			msg := &jsonrpc.Response{ID: r.id, Error: &jsonrpc.Error{Code: core.CodeServerError, Message: r.message}}
+			wrapKind := s.replyKind(r.to.wrapKind, false)
 			sendCtx, cancel := context.WithTimeout(ctx, core.Timeout)
-			err := s.publish(sendCtx, r.client, msg, []string{core.TagEvent, r.eventID})
+			err := s.publish(sendCtx, client, wrapKind, msg, []string{core.TagEvent, r.to.event.ID.Hex()})
 			cancel()
 			if err != nil {
-				s.opts.Logger.Warn("could not refuse a request", "client", r.client.Hex(), "error", err)
+				s.opts.Logger.Warn("could not refuse a request", "client", client.Hex(), "error", err)
 			}
 		}
 	}
 }
 
-// sign returns the event that carries msg to client.
+// replyKind returns the gift wrap kind that answers a message with this wrap kind. The
+// answer to a plaintext message is plaintext.
+func (s *Server) replyKind(wrapKind int, clientSupportsEphemeral bool) int {
+	if wrapKind == plaintext {
+		return plaintext
+	}
+	return s.opts.GiftWrap.Kind(clientSupportsEphemeral, wrapKind)
+}
+
+// sign returns the event that carries msg to client. It is not sealed yet.
 func (s *Server) sign(ctx context.Context, client nostr.PubKey, msg jsonrpc.Message, tags ...[]string) (nostr.Event, error) {
 	content, err := core.EncodeContent(msg)
 	if err != nil {
@@ -469,13 +492,17 @@ func (s *Server) sign(ctx context.Context, client nostr.PubKey, msg jsonrpc.Mess
 	return signer.Sign(ctx, s.opts.Signer, core.NewMessageTemplate(client.Hex(), content, tags...))
 }
 
-// publish sends msg to client.
-func (s *Server) publish(ctx context.Context, client nostr.PubKey, msg jsonrpc.Message, tags ...[]string) error {
+// publish sends msg to client, in a gift wrap of wrapKind or in plaintext.
+func (s *Server) publish(ctx context.Context, client nostr.PubKey, wrapKind int, msg jsonrpc.Message, tags ...[]string) error {
 	evt, err := s.sign(ctx, client, msg, tags...)
 	if err != nil {
 		return err
 	}
-	return s.opts.Pool.Publish(ctx, s.opts.Relays, evt)
+	sealed, err := seal(evt, client, wrapKind)
+	if err != nil {
+		return err
+	}
+	return s.opts.Pool.Publish(ctx, s.opts.Relays, sealed)
 }
 
 // messageParams holds the parameters that the server itself looks at. Which of
@@ -561,12 +588,16 @@ type serverConn struct {
 	lastUsed       time.Time
 	commonTagsSent bool
 	retired        bool // closes once no request is open
+
+	wrapKind        int  // of the client's latest message, or plaintext
+	clientEphemeral bool // the client supports ephemeral gift wraps
 }
 
 // clientRequest is a request from the client that has no response yet. The fields
 // below number change, so hold the connection's mu to use them.
 type clientRequest struct {
 	eventID       string
+	wrapKind      int        // of its gift wrap, or plaintext
 	id            jsonrpc.ID // the client's own id
 	progressToken jsonrpc.ID // not valid if the client did not ask for progress
 	number        int        // a newer request has a higher number
@@ -612,35 +643,34 @@ func (c *serverConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 }
 
 func (c *serverConn) send(ctx context.Context, msg jsonrpc.Message) (err error) {
-	var answers string // the event id of the client's request that msg belongs to
+	var request *clientRequest // the client's request that msg belongs to
 	switch m := msg.(type) {
 	case *jsonrpc.Response:
-		request := c.startAnswer(m.ID)
+		request = c.startAnswer(m.ID)
 		if request == nil {
 			return errors.New("the response matches no open request, or the client cancelled it")
 		}
 		defer func() { c.finishAnswer(m.ID, request, err == nil) }()
-		answers = request.eventID
 		response := *m
 		response.ID = request.id
 		msg = &response
 	case *jsonrpc.Request:
 		switch m.Method {
 		case core.MethodProgress:
-			answers = c.progressRequest(toID(readParams(m).ProgressToken))
+			request = c.progressRequest(toID(readParams(m).ProgressToken))
 		case core.MethodCancelled:
 			c.forgetPending(toID(readParams(m).RequestID))
 		}
 	}
 
 	var tags [][]string
-	if answers != "" {
-		tags = append(tags, []string{core.TagEvent, answers})
+	if request != nil {
+		tags = append(tags, []string{core.TagEvent, request.eventID})
 	}
 	commonTags := c.takeCommonTags()
 	tags = append(tags, commonTags...)
 
-	err = c.publish(ctx, msg, tags)
+	err = c.publish(ctx, msg, c.outboundKind(request), tags)
 	if err != nil {
 		if len(commonTags) > 0 {
 			c.returnCommonTags()
@@ -654,11 +684,27 @@ func (c *serverConn) send(ctx context.Context, msg jsonrpc.Message) (err error) 
 	return nil
 }
 
-func (c *serverConn) publish(ctx context.Context, msg jsonrpc.Message, tags [][]string) error {
+// outboundKind returns the gift wrap kind for a message that belongs to request, or
+// to none if that is nil.
+func (c *serverConn) outboundKind(request *clientRequest) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	wrapKind := c.wrapKind
+	if request != nil {
+		wrapKind = request.wrapKind
+	}
+	return c.server.replyKind(wrapKind, c.clientEphemeral)
+}
+
+func (c *serverConn) publish(ctx context.Context, msg jsonrpc.Message, wrapKind int, tags [][]string) error {
 	if !core.IsRequest(msg) {
-		return c.server.publish(ctx, c.client, msg, tags...)
+		return c.server.publish(ctx, c.client, wrapKind, msg, tags...)
 	}
 	evt, err := c.server.sign(ctx, c.client, msg, tags...)
+	if err != nil {
+		return err
+	}
+	sealed, err := seal(evt, c.client, wrapKind)
 	if err != nil {
 		return err
 	}
@@ -668,7 +714,7 @@ func (c *serverConn) publish(ctx context.Context, msg jsonrpc.Message, tags [][]
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	c.addPending(evt.ID.Hex(), pendingRequest{id: core.RequestID(msg), stopPublish: cancel})
-	if err := c.server.opts.Pool.Publish(ctx, c.server.opts.Relays, evt); err != nil {
+	if err := c.server.opts.Pool.Publish(ctx, c.server.opts.Relays, sealed); err != nil {
 		if _, unanswered := c.takePending(evt.ID.Hex()); unanswered {
 			return err
 		}
@@ -690,10 +736,15 @@ func (c *serverConn) closed() bool { return c.ctx.Err() != nil }
 
 // deliver passes a message from the client to Read. It never waits: when the
 // buffer is full it returns an error.
-func (c *serverConn) deliver(eventID string, msg jsonrpc.Message) error {
+func (c *serverConn) deliver(in received, msg jsonrpc.Message) error {
+	eventID := in.event.ID.Hex()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastUsed = time.Now()
+	c.wrapKind = in.wrapKind
+	if capabilitiesIn(in.event).EphemeralEncryption {
+		c.clientEphemeral = true
+	}
 
 	id := core.RequestID(msg)
 	if core.IsRequest(msg) {
@@ -711,6 +762,7 @@ func (c *serverConn) deliver(eventID string, msg jsonrpc.Message) error {
 		c.requestCount++
 		c.requests[core.RequestID(msg)] = &clientRequest{
 			eventID:       eventID,
+			wrapKind:      in.wrapKind,
 			id:            id,
 			progressToken: toID(readParams(msg).Meta["progressToken"]),
 			number:        c.requestCount,
@@ -782,10 +834,10 @@ func (c *serverConn) retire() {
 	}
 }
 
-// progressRequest returns the event id of the request that has this progress token,
-// or "" when there is none. If the client used the token more than once, it is the
-// newest request, as in the TypeScript SDK.
-func (c *serverConn) progressRequest(token jsonrpc.ID) string {
+// progressRequest returns the request that has this progress token, or nil. If the
+// client used the token more than once, it is the newest request, as in the
+// TypeScript SDK.
+func (c *serverConn) progressRequest(token jsonrpc.ID) *clientRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var newest *clientRequest
@@ -797,10 +849,7 @@ func (c *serverConn) progressRequest(token jsonrpc.ID) string {
 			newest = request
 		}
 	}
-	if newest == nil {
-		return ""
-	}
-	return newest.eventID
+	return newest
 }
 
 func (c *serverConn) addPending(eventID string, request pendingRequest) {

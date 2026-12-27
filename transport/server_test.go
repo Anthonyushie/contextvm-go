@@ -183,8 +183,6 @@ func TestNewServerChecksOptions(t *testing.T) {
 		{name: "no pool", change: func(o *ServerOptions) { o.Pool = nil }, wantErr: "Pool"},
 		{name: "no relays", change: func(o *ServerOptions) { o.Relays = nil }, wantErr: "Relays"},
 		{name: "no MCP server", change: func(o *ServerOptions) { o.MCPServer = nil }, wantErr: "MCPServer"},
-		{name: "optional encryption", change: func(o *ServerOptions) { o.Encryption = core.EncryptionOptional }, wantErr: "encryption"},
-		{name: "required encryption", change: func(o *ServerOptions) { o.Encryption = core.EncryptionRequired }, wantErr: "encryption"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -431,8 +429,12 @@ func TestServerSameIDFromTwoClients(t *testing.T) {
 // the server, its public key and a channel with the connection of each new client.
 func openConn(t *testing.T, pool relay.Pool) (*Server, nostr.PubKey, <-chan mcp.Connection) {
 	t.Helper()
+	return openConnWith(t, serverOptions(t, pool))
+}
+
+func openConnWith(t *testing.T, opts ServerOptions) (*Server, nostr.PubKey, <-chan mcp.Connection) {
+	t.Helper()
 	conns := make(chan mcp.Connection, 10)
-	opts := serverOptions(t, pool)
 	opts.OnSession = func(ctx context.Context, _ nostr.PubKey, transport mcp.Transport, _ bool) error {
 		conn, err := transport.Connect(ctx)
 		conns <- conn
@@ -1447,23 +1449,6 @@ func TestServerIgnoresEvents(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestServerIgnoresGiftWraps(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		pool := memrelay.New()
-		_, serverKey := startServer(t, serverOptions(t, pool))
-		client := newPeer(t, pool)
-		for _, kind := range []int{core.KindGiftWrap, core.KindEphemeralGiftWrap} {
-			wrap := client.event(t, nostr.Event{PubKey: serverKey}, kind, toolCall(1, "echo", `{"message":"hi"}`))
-			if err := pool.Publish(t.Context(), testURLs, wrap); err != nil {
-				t.Fatalf("Publish: %v", err)
-			}
-		}
-		if got := client.receive(t); len(got) != 0 {
-			t.Errorf("received %q", contents(got))
-		}
-	})
 }
 
 // A reply that no relay accepts is lost, but the session goes on.

@@ -281,6 +281,12 @@ Exceptions:
 
 ## M3: encryption
 
+Exceptions:
+
+1. The gift-wrap mode only decides which kind we send. TypeScript also ignores wraps of the other kind. We accept both, as CEP-19 advises, so a client in optional mode, which starts with kind 1059, can reach a server in ephemeral mode.
+2. The TypeScript client reads plaintext when its mode is required, and gift wraps when it is disabled. Ours ignores them, as both servers do.
+3. We drop a gift wrap when the message inside is not kind 25910, or has `p` tags that all name someone else. TypeScript checks neither, so whoever receives a message can wrap it again for another server, which then takes it as sent to itself.
+
 ## M4: discovery
 
 ## M5: gateway, proxy, CLI and v0.1.0

@@ -176,8 +176,6 @@ func TestNewClientTransportChecksOptions(t *testing.T) {
 		{name: "no pool", change: func(o *ClientOptions) { o.Pool = nil }, wantErr: "Pool"},
 		{name: "no relays", change: func(o *ClientOptions) { o.Relays = nil }, wantErr: "Relays"},
 		{name: "no server", change: func(o *ClientOptions) { o.ServerPubKey = nostr.PubKey{} }, wantErr: "ServerPubKey"},
-		{name: "optional encryption", change: func(o *ClientOptions) { o.Encryption = core.EncryptionOptional }, wantErr: "encryption"},
-		{name: "required encryption", change: func(o *ClientOptions) { o.Encryption = core.EncryptionRequired }, wantErr: "encryption"},
 		{name: "stateless", change: func(o *ClientOptions) { o.Stateless = true }, wantErr: "stateless"},
 	}
 	for _, tt := range tests {
@@ -361,8 +359,9 @@ func TestClientSends(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := memrelay.New()
 		server := newPeer(t, pool)
-		transport := newTransport(t, testOptions(t, pool, server.pubKey))
-		transport.opts.Encryption = core.EncryptionOptional // to get capability tags before encryption is built
+		opts := testOptions(t, pool, server.pubKey)
+		opts.Encryption = core.EncryptionOptional
+		transport := newTransport(t, opts)
 		conn := connect(t, transport)
 		clientKey, err := transport.opts.Signer.GetPublicKey(t.Context())
 		if err != nil {
@@ -391,8 +390,8 @@ func TestClientSends(t *testing.T) {
 		}
 		for _, step := range steps {
 			write(t, conn, step.content)
-			evt := <-server.events
-			if evt.Kind != core.KindMessage || evt.PubKey != clientKey || evt.Content != step.content {
+			evt, wrapKind := server.open(t, <-server.events)
+			if wrapKind != core.KindGiftWrap || evt.PubKey != clientKey || evt.Content != step.content {
 				t.Errorf("%s: sent %v", step.name, evt)
 			}
 			if !reflect.DeepEqual(evt.Tags, step.wantTags) {

@@ -26,6 +26,18 @@ func (m EncryptionMode) String() string {
 	}
 }
 
+// Accepts reports whether to read a message, which arrived encrypted or in plaintext.
+func (m EncryptionMode) Accepts(encrypted bool) bool {
+	switch m {
+	case EncryptionRequired:
+		return encrypted
+	case EncryptionDisabled:
+		return !encrypted
+	default:
+		return true
+	}
+}
+
 // ParseEncryptionMode reads "optional", "required" or "disabled".
 func ParseEncryptionMode(s string) (EncryptionMode, error) {
 	switch s {
@@ -40,8 +52,9 @@ func ParseEncryptionMode(s string) (EncryptionMode, error) {
 	}
 }
 
-// GiftWrapMode says which gift wrap kinds are used. The zero value is
-// GiftWrapOptional, which is also the TypeScript default.
+// GiftWrapMode says which gift wrap kind to send. It does not limit what we read: both
+// kinds are always accepted. The zero value is GiftWrapOptional, which is also the
+// TypeScript default.
 type GiftWrapMode int
 
 const (
@@ -61,6 +74,21 @@ func (m GiftWrapMode) String() string {
 		return "persistent"
 	default:
 		return fmt.Sprintf("GiftWrapMode(%d)", int(m))
+	}
+}
+
+// Kind returns the gift wrap kind to send. In optional mode that is the ephemeral kind
+// if the peer supports it, and otherwise fallback.
+func (m GiftWrapMode) Kind(peerSupportsEphemeral bool, fallback int) int {
+	switch {
+	case m == GiftWrapEphemeral:
+		return KindEphemeralGiftWrap
+	case m == GiftWrapPersistent:
+		return KindGiftWrap
+	case peerSupportsEphemeral:
+		return KindEphemeralGiftWrap
+	default:
+		return fallback
 	}
 }
 

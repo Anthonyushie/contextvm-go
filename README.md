@@ -1,5 +1,7 @@
 # contextvm-go
 
+[![CI](https://github.com/Anthonyushie/contextvm-go/actions/workflows/ci.yml/badge.svg)](https://github.com/Anthonyushie/contextvm-go/actions/workflows/ci.yml)
+
 A Go SDK for [ContextVM](https://github.com/ContextVM): the Model Context
 Protocol (MCP) carried over Nostr.
 

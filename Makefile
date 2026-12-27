@@ -1,0 +1,19 @@
+.PHONY: test vet integration interop conformance cover
+
+test:
+	go test -race ./...
+
+vet:
+	go vet ./...
+
+integration:
+	go test -race -tags integration ./...
+
+interop:
+	go test -tags interop -v ./interop/...
+
+conformance:
+	go test -race -run Conformance ./...
+
+cover:
+	go test -cover ./...

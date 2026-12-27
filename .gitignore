@@ -1,0 +1,17 @@
+# Go build output
+/bin/
+/dist/
+/cvm-go
+*.exe
+*.test
+
+# Coverage files
+*.out
+*.coverprofile
+coverage.html
+
+# Local keys: never commit these
+.env
+
+# Node (interop/ts)
+node_modules/

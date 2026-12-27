@@ -10,8 +10,10 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +34,93 @@ const (
 	clientTimeout = time.Minute // for one run of ts/client.mjs
 )
 
+// settings are the encryption settings of both sides in one test.
+type settings struct {
+	mode core.EncryptionMode
+	wrap core.GiftWrapMode
+
+	// The kinds we expect on the relay: of the client's first message, and of all others.
+	first, others nostr.Kind
+}
+
+func plaintext() settings {
+	return settings{mode: core.EncryptionDisabled, first: core.KindMessage, others: core.KindMessage}
+}
+
+func encrypted() []settings {
+	return []settings{
+		{core.EncryptionRequired, core.GiftWrapPersistent, core.KindGiftWrap, core.KindGiftWrap},
+		{core.EncryptionRequired, core.GiftWrapEphemeral, core.KindEphemeralGiftWrap, core.KindEphemeralGiftWrap},
+		// The defaults: the client does not know yet what the server supports.
+		{core.EncryptionOptional, core.GiftWrapOptional, core.KindGiftWrap, core.KindEphemeralGiftWrap},
+	}
+}
+
+// env returns the settings for the scripts in ts.
+func (s settings) env() []string {
+	return []string{"CVM_ENCRYPTION=" + s.mode.String(), "CVM_GIFTWRAP=" + s.wrap.String()}
+}
+
+// checkKinds compares the kinds of the events on the relay with what s expects.
+func checkKinds(t *testing.T, s settings, fromClient, fromServer []nostr.Kind) {
+	t.Helper()
+	if len(fromClient) < 2 || len(fromServer) == 0 {
+		t.Fatalf("the client sent %d events and the server %d, want more", len(fromClient), len(fromServer))
+	}
+	if fromClient[0] != s.first {
+		t.Errorf("the client's first event has kind %d, want %d", fromClient[0], s.first)
+	}
+	for _, kind := range slices.Concat(fromClient[1:], fromServer) {
+		if kind != s.others {
+			t.Errorf("the client sent the kinds %d and the server %d, want only %d after the first", fromClient, fromServer, s.others)
+			return
+		}
+	}
+}
+
+// recordingPool remembers the kind of every event that our side sends and receives.
+type recordingPool struct {
+	relay.Pool
+
+	mu             sync.Mutex
+	sent, received []nostr.Kind
+}
+
+func (p *recordingPool) Publish(ctx context.Context, urls []string, evt nostr.Event) error {
+	p.mu.Lock()
+	p.sent = append(p.sent, evt.Kind)
+	p.mu.Unlock()
+	return p.Pool.Publish(ctx, urls, evt)
+}
+
+func (p *recordingPool) Subscribe(ctx context.Context, urls []string, filter nostr.Filter) (<-chan nostr.Event, error) {
+	events, err := p.Pool.Subscribe(ctx, urls, filter)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan nostr.Event)
+	go func() { // ends with the subscription
+		defer close(out)
+		for evt := range events {
+			p.mu.Lock()
+			p.received = append(p.received, evt.Kind)
+			p.mu.Unlock()
+			select {
+			case out <- evt:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
+func (p *recordingPool) kinds() (sent, received []nostr.Kind) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.sent), slices.Clone(p.received)
+}
+
 // requireRelay fails the test when the local relay is not running.
 func requireRelay(t *testing.T) {
 	t.Helper()
@@ -43,9 +132,8 @@ func requireRelay(t *testing.T) {
 }
 
 // startTSServer starts ts/server.mjs with a new key and returns its public key once
-// it can receive requests. The server stops when the test ends. Each env entry has
-// the form "CVM_ENCRYPTION=required" and overrides the defaults.
-func startTSServer(t *testing.T, env ...string) nostr.PubKey {
+// it can receive requests. The server stops when the test ends.
+func startTSServer(t *testing.T, s settings) nostr.PubKey {
 	t.Helper()
 	requireRelay(t)
 	keys := signer.Generate()
@@ -54,10 +142,8 @@ func startTSServer(t *testing.T, env ...string) nostr.PubKey {
 	cmd.Env = append(os.Environ(),
 		"CVM_SERVER_SK="+keys.SecretHex,
 		"CVM_RELAY="+relayURL,
-		"CVM_ENCRYPTION=disabled",
-		"CVM_GIFTWRAP=optional",
 	)
-	cmd.Env = append(cmd.Env, env...)
+	cmd.Env = append(cmd.Env, s.env()...)
 	cmd.Stderr = t.Output()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -106,21 +192,23 @@ func startTSServer(t *testing.T, env ...string) nostr.PubKey {
 }
 
 // connectGoClient connects an MCP client with a new key to server through our
-// ClientTransport. The session closes when the test ends.
-func connectGoClient(t *testing.T, server nostr.PubKey) *mcp.ClientSession {
+// ClientTransport. The session closes when the test ends. The pool shows what the
+// client sent and received.
+func connectGoClient(t *testing.T, server nostr.PubKey, s settings) (*mcp.ClientSession, *recordingPool) {
 	t.Helper()
 	key, err := signer.New(t.Context(), signer.Generate().SecretHex, nil)
 	if err != nil {
 		t.Fatalf("signer.New: %v", err)
 	}
-	pool := relay.NewNostrPool()
+	pool := &recordingPool{Pool: relay.NewNostrPool()}
 	t.Cleanup(func() { pool.Close() })
 	clientTransport, err := transport.NewClientTransport(transport.ClientOptions{
 		Signer:       key,
 		Pool:         pool,
 		Relays:       []string{relayURL},
 		ServerPubKey: server,
-		Encryption:   core.EncryptionDisabled,
+		Encryption:   s.mode,
+		GiftWrap:     s.wrap,
 	})
 	if err != nil {
 		t.Fatalf("NewClientTransport: %v", err)
@@ -131,7 +219,7 @@ func connectGoClient(t *testing.T, server nostr.PubKey) *mcp.ClientSession {
 		t.Fatalf("Connect: %v", err)
 	}
 	t.Cleanup(func() { session.Close() })
-	return session
+	return session, pool
 }
 
 // callTool calls a tool and returns its result, which must be one text.
@@ -171,9 +259,10 @@ func (p livePool) Subscribe(ctx context.Context, urls []string, filter nostr.Fil
 
 // startGoServer runs our server with a new key in this process until the test
 // ends. It has the tools that ts/client.mjs calls: echo and add. It returns its
-// public key, once it can receive requests, and a channel that gets the name of
-// the client for every call of echo.
-func startGoServer(t *testing.T) (nostr.PubKey, <-chan string) {
+// public key, once it can receive requests, a channel that gets the name of the
+// client for every call of echo, and the pool, which shows what the server sent and
+// received.
+func startGoServer(t *testing.T, s settings) (nostr.PubKey, <-chan string, *recordingPool) {
 	t.Helper()
 	requireRelay(t)
 	key, err := signer.New(t.Context(), signer.Generate().SecretHex, nil)
@@ -205,16 +294,17 @@ func startGoServer(t *testing.T) (nostr.PubKey, <-chan string) {
 		return text(strconv.FormatFloat(in.A+in.B, 'f', -1, 64)), nil, nil
 	})
 
-	nostrPool := relay.NewNostrPool()
-	t.Cleanup(func() { nostrPool.Close() }) // runs after the cleanup below
-	pool := livePool{Pool: nostrPool, live: make(chan struct{})}
+	recorder := &recordingPool{Pool: relay.NewNostrPool()}
+	t.Cleanup(func() { recorder.Close() }) // runs after the cleanup below
+	pool := livePool{Pool: recorder, live: make(chan struct{})}
 	server, err := transport.NewServer(transport.ServerOptions{
 		Signer:     key,
 		Pool:       pool,
 		Relays:     []string{relayURL},
 		MCPServer:  mcpServer,
 		Info:       transport.ServerInfo{Name: "go-interop-server"},
-		Encryption: core.EncryptionDisabled,
+		Encryption: s.mode,
+		GiftWrap:   s.wrap,
 		Logger:     slog.New(slog.NewTextHandler(t.Output(), nil)),
 	})
 	if err != nil {
@@ -240,7 +330,7 @@ func startGoServer(t *testing.T) (nostr.PubKey, <-chan string) {
 	case <-time.After(readyTimeout):
 		t.Fatalf("the server was not ready within %v", readyTimeout)
 	}
-	return pubKey, callers
+	return pubKey, callers, recorder
 }
 
 // tsClientResult is what ts/client.mjs prints.
@@ -252,7 +342,7 @@ type tsClientResult struct {
 
 // runTSClient runs ts/client.mjs with a new key against server. Each env entry has
 // the form "CVM_STATELESS=1" and overrides the defaults.
-func runTSClient(t *testing.T, server nostr.PubKey, env ...string) tsClientResult {
+func runTSClient(t *testing.T, server nostr.PubKey, s settings, env ...string) tsClientResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), clientTimeout)
 	defer cancel()
@@ -260,10 +350,9 @@ func runTSClient(t *testing.T, server nostr.PubKey, env ...string) tsClientResul
 	cmd.Env = append(os.Environ(),
 		"CVM_CLIENT_SK="+signer.Generate().SecretHex,
 		"CVM_RELAY="+relayURL,
-		"CVM_ENCRYPTION=disabled",
-		"CVM_GIFTWRAP=optional",
 		"CVM_STATELESS=0",
 	)
+	cmd.Env = append(cmd.Env, s.env()...)
 	cmd.Env = append(cmd.Env, env...)
 	cmd.Stderr = t.Output()
 	output, err := cmd.Output()

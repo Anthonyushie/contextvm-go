@@ -4,6 +4,8 @@
 //
 // Each flag that is not set is read from the environment instead; run it with -h
 // for the names. Set CVM_DEBUG=1 to log every raw event sent and received.
+//
+// It encrypts everything it sends, so the server must support encryption.
 package main
 
 import (
@@ -103,7 +105,7 @@ func run(ctx context.Context, cfg config) error {
 		Pool:         pool,
 		Relays:       relays,
 		ServerPubKey: server.PublicKey,
-		Encryption:   core.EncryptionDisabled,
+		Encryption:   core.EncryptionOptional,
 	})
 	if err != nil {
 		return err

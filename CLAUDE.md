@@ -150,7 +150,8 @@ internal/testutil, interop/ (Go interop tests), interop/ts (TypeScript harness),
   Git Bash: `set -a; source .env; set +a`
   PowerShell: `Get-Content .env | Where-Object { $_ -match '^\w+=' } | ForEach-Object { $k, $v = $_ -split '=', 2; Set-Item "env:$k" $v }`
 - TypeScript server: npx -y cvmi@0.4.1 serve --relays ws://localhost:3334 --private-key $CVM_SERVER_SK
-  --encryption-mode disabled -- npx -y @modelcontextprotocol/server-everything
+  -- npx -y @modelcontextprotocol/server-everything
 - TypeScript client: npx -y cvmi@0.4.1 call <server npub or hex> echo message=hi --relays ws://localhost:3334
-  --private-key $CVM_CLIENT_SK --encryption-mode disabled   (add --stateful to force the handshake)
-- Until encryption lands in M3, always pass --encryption-mode disabled to cvmi.
+  --private-key $CVM_CLIENT_SK   (add --stateful to force the handshake)
+- cvmi and the examples encrypt by default. To test another mode, pass --encryption-mode required or
+  --encryption-mode disabled to cvmi. examples/server answers both forms; examples/client always encrypts.

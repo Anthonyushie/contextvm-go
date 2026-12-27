@@ -94,6 +94,12 @@ func checkServer(t *testing.T, session *mcp.ClientSession) {
 }
 
 func TestServeOverRelay(t *testing.T) {
+	for _, mode := range []core.EncryptionMode{core.EncryptionRequired, core.EncryptionDisabled} {
+		t.Run("client encryption "+mode.String(), func(t *testing.T) { testServeOverRelay(t, mode) })
+	}
+}
+
+func testServeOverRelay(t *testing.T, clientMode core.EncryptionMode) {
 	synctest.Test(t, func(t *testing.T) {
 		keys := signer.Generate()
 		cfg := testConfig
@@ -126,7 +132,7 @@ func TestServeOverRelay(t *testing.T) {
 			Pool:         pool,
 			Relays:       []string{cfg.relay},
 			ServerPubKey: serverKey,
-			Encryption:   core.EncryptionDisabled,
+			Encryption:   clientMode,
 			Logger:       slog.New(slog.DiscardHandler),
 		})
 		if err != nil {

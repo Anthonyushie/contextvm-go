@@ -6,6 +6,8 @@
 // The secret key comes from CVM_SERVER_SK or -key; run it with -h for all flags.
 // Set CVM_DEBUG=1 to log every raw event sent and received.
 //
+// It accepts encrypted and plaintext requests, and answers each in the same way.
+//
 // With -stdio it serves the same things over stdin and stdout instead, like any
 // local MCP server. It then needs no relay and no key.
 package main
@@ -111,7 +113,7 @@ func serve(ctx context.Context, cfg config, pool relay.Pool, out io.Writer) erro
 		Relays:     []string{cfg.relay},
 		MCPServer:  newServer(cfg),
 		Info:       transport.ServerInfo{Name: cfg.name, About: cfg.about},
-		Encryption: core.EncryptionDisabled,
+		Encryption: core.EncryptionOptional,
 	})
 	if err != nil {
 		return err

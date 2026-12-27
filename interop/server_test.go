@@ -5,31 +5,35 @@ package interop
 import (
 	"slices"
 	"testing"
+)
 
-	"fiatjaf.com/nostr"
+const (
+	fromHandshake = "ts-interop-client"          // the name that ts/client.mjs sends
+	noHandshake   = "contextvm-stateless-client" // our name for a client without a handshake
 )
 
 func TestTSClientToGoServer_Plain(t *testing.T) {
-	server, callers := startGoServer(t)
-	checkTSClient(t, server)
-	if got := <-callers; got != "ts-interop-client" {
-		t.Errorf("the server saw the client %q, want the name from the handshake", got)
+	checkTSClient(t, plaintext(), fromHandshake)
+}
+
+func TestTSClientToGoServer_Encrypted(t *testing.T) {
+	for _, s := range encrypted() {
+		t.Run(s.wrap.String(), func(t *testing.T) { checkTSClient(t, s, fromHandshake) })
 	}
 }
 
 // A stateless client answers initialize itself, so the server gets no handshake.
 func TestTSClientToGoServer_Stateless(t *testing.T) {
-	server, callers := startGoServer(t)
-	checkTSClient(t, server, "CVM_STATELESS=1")
-	if got := <-callers; got != "contextvm-stateless-client" {
-		t.Errorf("the server saw the client %q, want the name for clients without a handshake", got)
-	}
+	checkTSClient(t, plaintext(), noHandshake, "CVM_STATELESS=1")
 }
 
-// checkTSClient runs the TypeScript client and checks everything it got.
-func checkTSClient(t *testing.T, server nostr.PubKey, env ...string) {
+// checkTSClient runs the TypeScript client against our server. It checks everything
+// that the client got, the name that the server saw, and in which form the messages
+// went over the relay.
+func checkTSClient(t *testing.T, s settings, wantName string, env ...string) {
 	t.Helper()
-	got := runTSClient(t, server, env...)
+	server, callers, wire := startGoServer(t, s)
+	got := runTSClient(t, server, s, env...)
 	if want := []string{"add", "echo"}; !slices.Equal(got.Tools, want) {
 		t.Errorf("tools = %v, want %v", got.Tools, want)
 	}
@@ -39,4 +43,10 @@ func checkTSClient(t *testing.T, server nostr.PubKey, env ...string) {
 	if got.Add != "5" {
 		t.Errorf("add = %q, want 5", got.Add)
 	}
+	if name := <-callers; name != wantName {
+		t.Errorf("the server saw the client %q, want %q", name, wantName)
+	}
+
+	sent, received := wire.kinds()
+	checkKinds(t, s, received, sent)
 }

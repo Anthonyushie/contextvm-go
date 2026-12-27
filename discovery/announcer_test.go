@@ -74,19 +74,24 @@ func newFullServer() *mcp.Server {
 	return s
 }
 
-func newAnnouncer(t *testing.T, pool relay.Pool, s *mcp.Server) *Announcer {
+func newKey(t *testing.T) nostr.Keyer {
 	t.Helper()
 	key, err := signer.New(t.Context(), signer.Generate().SecretHex, nil)
 	if err != nil {
 		t.Fatalf("signer.New: %v", err)
 	}
-	return &Announcer{Signer: key, Pool: pool, Relays: []string{relayA}, Server: s}
+	return key
 }
 
-// stored returns the events by a that the relay at url has.
-func stored(t *testing.T, a *Announcer, pool relay.Pool, url string, kinds ...nostr.Kind) []nostr.Event {
+func newAnnouncer(t *testing.T, pool relay.Pool, s *mcp.Server) *Announcer {
 	t.Helper()
-	author, err := a.Signer.GetPublicKey(t.Context())
+	return &Announcer{Signer: newKey(t), Pool: pool, Relays: []string{relayA}, Server: s}
+}
+
+// stored returns the events by key that the relay at url has.
+func stored(t *testing.T, key nostr.Keyer, pool relay.Pool, url string, kinds ...nostr.Kind) []nostr.Event {
+	t.Helper()
+	author, err := key.GetPublicKey(t.Context())
 	if err != nil {
 		t.Fatalf("GetPublicKey: %v", err)
 	}
@@ -112,7 +117,7 @@ func stored(t *testing.T, a *Announcer, pool relay.Pool, url string, kinds ...no
 func announced(t *testing.T, a *Announcer, pool relay.Pool, url string) map[int]nostr.Event {
 	t.Helper()
 	byKind := make(map[int]nostr.Event)
-	for _, evt := range stored(t, a, pool, url, server, tools, resources, templates, prompts) {
+	for _, evt := range stored(t, a.Signer, pool, url, server, tools, resources, templates, prompts) {
 		if _, twice := byKind[int(evt.Kind)]; twice {
 			t.Errorf("the relay has more than one event of kind %d", evt.Kind)
 		}
@@ -126,7 +131,7 @@ func announced(t *testing.T, a *Announcer, pool relay.Pool, url string) map[int]
 func deletions(t *testing.T, a *Announcer, pool relay.Pool, url, reason string, kindOf map[string]int) map[int][]string {
 	t.Helper()
 	byKind := make(map[int][]string)
-	for _, evt := range stored(t, a, pool, url, core.KindDeletion) {
+	for _, evt := range stored(t, a.Signer, pool, url, core.KindDeletion) {
 		if evt.Content != reason {
 			t.Errorf("a deletion has the reason %q, want %q", evt.Content, reason)
 		}
@@ -384,7 +389,7 @@ func TestDelete(t *testing.T) {
 		if err := a.Delete(t.Context(), "nothing yet"); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
-		if got := stored(t, a, pool, relayA); len(got) != 0 {
+		if got := stored(t, a.Signer, pool, relayA); len(got) != 0 {
 			t.Errorf("without announcements, Delete sent %v", got)
 		}
 
@@ -587,8 +592,8 @@ func TestDeleteWithTwoRelays(t *testing.T) {
 				if took := time.Since(start); took != tt.wantTime {
 					t.Errorf("Delete took %v, want %v", took, tt.wantTime)
 				}
-				gotA := len(stored(t, a, pool, relayA, core.KindDeletion))
-				gotB := len(stored(t, a, pool, relayB, core.KindDeletion))
+				gotA := len(stored(t, a.Signer, pool, relayA, core.KindDeletion))
+				gotB := len(stored(t, a.Signer, pool, relayB, core.KindDeletion))
 				if gotA != tt.wantA || gotB != tt.wantB {
 					t.Errorf("the relays have %d and %d deletions, want %d and %d", gotA, gotB, tt.wantA, tt.wantB)
 				}
@@ -600,7 +605,7 @@ func TestDeleteWithTwoRelays(t *testing.T) {
 				if err := a.Delete(t.Context(), "bye"); err != nil {
 					t.Fatalf("second Delete: %v", err)
 				}
-				again := len(stored(t, a, pool, relayA, core.KindDeletion)) - gotA
+				again := len(stored(t, a.Signer, pool, relayA, core.KindDeletion)) - gotA
 				if want := map[bool]int{true: 5, false: 0}[tt.wantErr != nil]; again != want {
 					t.Errorf("the second Delete sent %d deletions, want %d", again, want)
 				}

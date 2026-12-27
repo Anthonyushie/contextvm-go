@@ -91,9 +91,14 @@ func seal(evt nostr.Event, recipient nostr.PubKey, wrapKind int) (nostr.Event, e
 
 // capabilitiesIn returns what the sender of evt says it supports.
 func capabilitiesIn(evt nostr.Event) core.PeerCapabilities {
+	return core.LearnCapabilities(plainTags(evt))
+}
+
+// plainTags returns the tags of evt in the form that package core uses.
+func plainTags(evt nostr.Event) [][]string {
 	tags := make([][]string, 0, len(evt.Tags))
 	for _, tag := range evt.Tags {
 		tags = append(tags, tag)
 	}
-	return core.LearnCapabilities(tags)
+	return tags
 }

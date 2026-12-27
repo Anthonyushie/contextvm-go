@@ -77,6 +77,35 @@ func TestCommonTags(t *testing.T) {
 	}
 }
 
+func TestRelayListURLs(t *testing.T) {
+	tests := []struct {
+		name string
+		tags [][]string
+		want []string
+	}{
+		{name: "no tags"},
+		{name: "no relays", tags: [][]string{{"p", "wss://a"}, {"r"}, {"r", ""}, {}}},
+		{name: "in order", tags: [][]string{{"r", "wss://b"}, {"r", "wss://a"}}, want: []string{"wss://b", "wss://a"}},
+		{
+			name: "relays without a mark count alone",
+			tags: [][]string{{"r", "wss://read", "read"}, {"r", "wss://a"}, {"r", "wss://write", "write"}, {"r", "wss://b", ""}},
+			want: []string{"wss://a", "wss://b"},
+		},
+		{
+			name: "only marked relays",
+			tags: [][]string{{"r", "wss://write", "write"}, {"r", "wss://read", "read"}, {"r", "wss://other", "other"}},
+			want: []string{"wss://read", "wss://write"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := RelayListURLs(tt.tags); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("RelayListURLs() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestServerInfoTags(t *testing.T) {
 	tests := []struct {
 		test                          string

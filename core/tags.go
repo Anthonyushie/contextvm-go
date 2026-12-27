@@ -49,3 +49,31 @@ func CommonTags(info ServerInfo, mode EncryptionMode, wrapMode GiftWrapMode) [][
 	tags := ServerInfoTags(info.Name, info.About, info.Website, info.Picture)
 	return append(tags, CapabilityTags(mode, wrapMode)...)
 }
+
+// RelayListURLs returns the relays to reach a server through, from the tags of its relay list
+// (CEP-17). A relay can be marked "read" or "write". Those count only when the list has no
+// relay without a mark.
+func RelayListURLs(tags [][]string) []string {
+	var unmarked, read, write []string
+	for _, tag := range tags {
+		if len(tag) < 2 || tag[0] != TagRelay || tag[1] == "" {
+			continue
+		}
+		mark := ""
+		if len(tag) > 2 {
+			mark = tag[2]
+		}
+		switch mark {
+		case "":
+			unmarked = append(unmarked, tag[1])
+		case "read":
+			read = append(read, tag[1])
+		case "write":
+			write = append(write, tag[1])
+		}
+	}
+	if len(unmarked) > 0 {
+		return unmarked
+	}
+	return append(read, write...)
+}

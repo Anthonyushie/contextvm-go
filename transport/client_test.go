@@ -511,6 +511,70 @@ func TestClientFailedPublish(t *testing.T) {
 	})
 }
 
+// unconfirmedPool publishes events but never gets a confirmation from the relay.
+type unconfirmedPool struct{ relay.Pool }
+
+func (p unconfirmedPool) Publish(ctx context.Context, urls []string, evt nostr.Event) error {
+	if err := p.Pool.Publish(ctx, urls, evt); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestClientWriteWithoutConfirmation(t *testing.T) {
+	tests := []struct {
+		name     string
+		content  string
+		answer   bool          // the server answers after one second
+		closes   time.Duration // when the connection closes, 0 for never
+		wantErr  error
+		wantWait time.Duration
+		want     []string // messages that Read returns
+	}{
+		{name: "request without a response", content: request, wantErr: errRejected, wantWait: core.Timeout},
+		{name: "request with a response", content: request, answer: true, wantWait: time.Second, want: []string{response}},
+		{name: "notification", content: notification, wantErr: errRejected, wantWait: core.Timeout},
+		{name: "request, then the connection closes", content: request, closes: 2 * time.Second, wantErr: mcp.ErrConnectionClosed, wantWait: 2 * time.Second},
+		{name: "notification, then the connection closes", content: notification, closes: 2 * time.Second, wantErr: mcp.ErrConnectionClosed, wantWait: 2 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := memrelay.New()
+				server := newPeer(t, pool)
+				server.serve(t, func(req nostr.Event) []nostr.Event {
+					if !tt.answer {
+						return nil
+					}
+					time.Sleep(time.Second)
+					return []nostr.Event{server.event(t, req, core.KindMessage, response, eTag(req))}
+				})
+				conn := connect(t, newTransport(t, testOptions(t, unconfirmedPool{pool}, server.pubKey)))
+				if tt.closes > 0 {
+					time.AfterFunc(tt.closes, func() { conn.Close() })
+				}
+
+				start := time.Now()
+				err := conn.Write(t.Context(), decode(t, tt.content))
+				if waited := time.Since(start); waited != tt.wantWait {
+					t.Errorf("Write returned after %v, want %v", waited, tt.wantWait)
+				}
+				if !errors.Is(err, tt.wantErr) {
+					t.Errorf("Write error = %v, want %v", err, tt.wantErr)
+				}
+				if tt.closes > 0 {
+					return
+				}
+				time.Sleep(2 * core.Timeout)
+				if got := readAll(t, conn); !slices.Equal(got, tt.want) {
+					t.Errorf("received %q, want %q", got, tt.want)
+				}
+			})
+		})
+	}
+}
+
 func TestClientClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := memrelay.New()

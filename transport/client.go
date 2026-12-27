@@ -46,7 +46,7 @@ type ClientOptions struct {
 	Encryption   core.EncryptionMode // must be core.EncryptionDisabled until encryption is built
 	GiftWrap     core.GiftWrapMode
 	Stateless    bool          // not built yet, must be false
-	Timeout      time.Duration // how long to wait for each response, default core.Timeout
+	Timeout      time.Duration // how long to try to send a message, and then to wait for its response; default core.Timeout
 	Logger       *slog.Logger  // default slog.Default()
 }
 
@@ -138,10 +138,11 @@ type clientConn struct {
 	capabilitiesSent bool
 }
 
-// pendingRequest is a request we sent that has no response yet.
+// pendingRequest is a request that has no response yet.
 type pendingRequest struct {
-	id     jsonrpc.ID
-	expiry *time.Timer
+	id          jsonrpc.ID
+	stopPublish context.CancelFunc
+	expiry      *time.Timer // nil until a relay has accepted the request
 }
 
 // Read implements mcp.Connection.
@@ -156,12 +157,22 @@ func (c *clientConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 	}
 }
 
-// Write implements mcp.Connection. It returns once a relay has accepted msg.
+// Write implements mcp.Connection. It returns once a relay has accepted msg, and
+// gives up after opts.Timeout or when the connection closes.
 func (c *clientConn) Write(ctx context.Context, msg jsonrpc.Message) error {
+	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+
 	if c.ctx.Err() != nil {
 		return mcp.ErrConnectionClosed
 	}
-	if err := c.send(ctx, msg); err != nil {
+	err := c.send(ctx, msg)
+	if err != nil && c.ctx.Err() != nil {
+		return mcp.ErrConnectionClosed
+	}
+	if err != nil {
 		return fmt.Errorf("%w: %w", errRejected, err)
 	}
 	return nil
@@ -173,9 +184,10 @@ func (c *clientConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, request := range c.pending {
-		request.expiry.Stop()
+		if request.expiry != nil {
+			request.expiry.Stop()
+		}
 	}
-	clear(c.pending)
 	return nil
 }
 
@@ -211,15 +223,17 @@ func (c *clientConn) send(ctx context.Context, msg jsonrpc.Message) error {
 		return c.opts.Pool.Publish(ctx, c.opts.Relays, evt)
 	}
 
-	// The response can arrive before Publish returns, so expect it from now on.
-	c.addPending(evt.ID.Hex(), core.RequestID(msg))
+	// The response can arrive before a relay confirms the request, and some relays
+	// never confirm. So expect the response from now on, and let it end Publish.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.addPending(evt.ID.Hex(), pendingRequest{id: core.RequestID(msg), stopPublish: cancel})
 	if err := c.opts.Pool.Publish(ctx, c.opts.Relays, evt); err != nil {
-		c.takePending(evt.ID.Hex())
-		return err
+		if _, unanswered := c.takePending(evt.ID.Hex()); unanswered {
+			return err
+		}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.capabilitiesSent = true
+	c.requestSent(evt.ID.Hex())
 	return nil
 }
 
@@ -294,20 +308,31 @@ func (c *clientConn) unsentCapabilityTags() [][]string {
 	return core.CapabilityTags(c.opts.Encryption, c.opts.GiftWrap)
 }
 
-// addPending records a request we are sending. If no response arrives in time, the
-// caller gets an error response instead of waiting forever.
-func (c *clientConn) addPending(eventID string, id jsonrpc.ID) {
+func (c *clientConn) addPending(eventID string, request pendingRequest) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	expiry := time.AfterFunc(c.opts.Timeout, func() {
+	c.pending[eventID] = request
+}
+
+// requestSent starts the timeout of a request that has no response yet. If none
+// arrives in time, the caller gets an error response instead of waiting forever.
+func (c *clientConn) requestSent(eventID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.capabilitiesSent = true
+	request, ok := c.pending[eventID]
+	if !ok {
+		return
+	}
+	request.expiry = time.AfterFunc(c.opts.Timeout, func() {
 		if _, ok := c.takePending(eventID); ok {
-			c.deliver(&jsonrpc.Response{ID: id, Error: &jsonrpc.Error{
+			c.deliver(&jsonrpc.Response{ID: request.id, Error: &jsonrpc.Error{
 				Code:    codeRequestTimeout,
 				Message: fmt.Sprintf("no response from the server within %v", c.opts.Timeout),
 			}})
 		}
 	})
-	c.pending[eventID] = pendingRequest{id: id, expiry: expiry}
+	c.pending[eventID] = request
 }
 
 // takePending removes a pending request and returns its JSON-RPC id.
@@ -316,7 +341,10 @@ func (c *clientConn) takePending(eventID string) (jsonrpc.ID, bool) {
 	defer c.mu.Unlock()
 	request, ok := c.pending[eventID]
 	if ok {
-		request.expiry.Stop()
+		request.stopPublish()
+		if request.expiry != nil {
+			request.expiry.Stop()
+		}
 		delete(c.pending, eventID)
 	}
 	return request.id, ok

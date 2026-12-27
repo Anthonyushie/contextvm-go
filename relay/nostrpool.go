@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,13 +20,24 @@ import (
 )
 
 const (
-	confirmTimeout = 5 * time.Second  // how long Subscribe waits for the relays
-	resumeWindow   = 30 * time.Minute // how far back to look after a lost connection
-	minRetryWait   = time.Second
+	confirmTimeout = 5 * time.Second // how long Subscribe waits for the relays
+	minRetryWait   = time.Second     // between attempts to subscribe
 	maxRetryWait   = time.Minute
+
+	// These values are the same as in the TypeScript SDK.
+	publishRetryWait = 500 * time.Millisecond // between attempts to publish
+	publishLogWait   = 10 * time.Second       // between warnings about failed attempts
+	maxEventMessage  = 128 * 1024             // bytes of the message that carries an event
+	resumeWindow     = 30 * 60                // seconds to look back after a lost connection
+	pingInterval     = 2 * time.Minute        // between checks that a relay still answers
+	pingTimeout      = 20 * time.Second
 )
 
-var errClosed = errors.New("the relay pool is closed")
+var (
+	errClosed   = errors.New("the relay pool is closed")
+	errRejected = errors.New("the relay refused the event")
+	errNoAnswer = errors.New("no answer yet")
+)
 
 // NostrPool is the Pool that talks to real relays. It keeps one connection per
 // relay.
@@ -36,9 +49,11 @@ type NostrPool struct {
 	ctx    context.Context // ends when the pool closes
 	cancel context.CancelFunc
 	log    *slog.Logger
+	client *http.Client // opens the connections, tests replace it
 
 	mu          sync.Mutex
-	connections map[string]*connection // by relay url
+	connections map[string]*connection   // by relay url
+	connected   map[string]chan struct{} // see nextConnection, by relay url
 }
 
 var _ Pool = (*NostrPool)(nil)
@@ -59,7 +74,14 @@ func NewNostrPool() *NostrPool {
 	if os.Getenv("CVM_DEBUG") == "1" {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
-	return &NostrPool{ctx: ctx, cancel: cancel, log: log, connections: make(map[string]*connection)}
+	return &NostrPool{
+		ctx:         ctx,
+		cancel:      cancel,
+		log:         log,
+		client:      &http.Client{Transport: &http.Transport{}},
+		connections: make(map[string]*connection),
+		connected:   make(map[string]chan struct{}),
+	}
 }
 
 // Close implements Pool.
@@ -68,8 +90,8 @@ func (p *NostrPool) Close() error {
 	return nil
 }
 
-// Publish implements Pool. It returns as soon as one relay accepts evt. Slower
-// relays still get the event, even if ctx ends first.
+// Publish implements Pool. Slower relays still get the event after Publish
+// returns, even if ctx ends first.
 func (p *NostrPool) Publish(ctx context.Context, urls []string, evt nostr.Event) error {
 	urls, err := cleanURLs(urls)
 	if err != nil {
@@ -81,8 +103,41 @@ func (p *NostrPool) Publish(ctx context.Context, urls []string, evt nostr.Event)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("publishing event: %w", err)
 	}
+	message, err := nostr.EventEnvelope{Event: evt}.MarshalJSON()
+	if err != nil {
+		return fmt.Errorf("publishing event: %w", err)
+	}
+	if len(message) > maxEventMessage {
+		return fmt.Errorf("publishing event: it takes %d bytes, more than the limit of %d", len(message), maxEventMessage)
+	}
 	p.log.Debug("event sent", "relays", urls, "event", evt)
 
+	var logged time.Time
+	for {
+		err := p.publishOnce(ctx, urls, evt)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, errRejected) {
+			return fmt.Errorf("publishing event: %w", err)
+		}
+		if ctx.Err() == nil && p.ctx.Err() == nil && time.Since(logged) >= publishLogWait {
+			p.log.Warn("no relay accepted the event yet, will retry", "event", evt.ID.Hex(), "error", err)
+			logged = time.Now()
+		}
+		select {
+		case <-time.After(publishRetryWait):
+		case <-ctx.Done():
+			return fmt.Errorf("publishing event: no relay accepted it in time: %w", errors.Join(ctx.Err(), err))
+		case <-p.ctx.Done():
+			return fmt.Errorf("publishing event: %w", errClosed)
+		}
+	}
+}
+
+// publishOnce sends evt to every relay and waits until one accepts it or all have
+// failed. The error is errRejected if a relay refused evt.
+func (p *NostrPool) publishOnce(ctx context.Context, urls []string, evt nostr.Event) error {
 	// These goroutines always finish: the library gives up after 7 s to connect
 	// and 7 s to get an answer, and results has room for every relay.
 	background := context.WithoutCancel(ctx)
@@ -102,11 +157,12 @@ func (p *NostrPool) Publish(ctx context.Context, urls []string, evt nostr.Event)
 			}
 			errs = append(errs, err)
 		case <-ctx.Done():
-			errs = append(errs, ctx.Err())
-			return fmt.Errorf("publishing event: no relay accepted it in time: %w", errors.Join(errs...))
+			return errors.Join(append(errs, errNoAnswer)...)
+		case <-p.ctx.Done():
+			return errors.Join(append(errs, errNoAnswer)...)
 		}
 	}
-	return fmt.Errorf("publishing event: no relay accepted it: %w", errors.Join(errs...))
+	return errors.Join(errs...)
 }
 
 func (p *NostrPool) publishTo(ctx context.Context, url string, evt nostr.Event) error {
@@ -114,10 +170,16 @@ func (p *NostrPool) publishTo(ctx context.Context, url string, evt nostr.Event) 
 	if err != nil {
 		return fmt.Errorf("%s: %w", url, err)
 	}
-	if err := relay.Publish(ctx, evt); err != nil {
-		return fmt.Errorf("%s: %w", url, err)
+	err = relay.Publish(ctx, evt)
+	if err == nil {
+		return nil
 	}
-	return nil
+	// The library reports a refusal as "msg: <reason>". Its other errors mean that
+	// the relay did not answer.
+	if reason, refused := strings.CutPrefix(err.Error(), "msg: "); refused {
+		return fmt.Errorf("%s: %w: %s", url, errRejected, reason)
+	}
+	return fmt.Errorf("%s: %w", url, err)
 }
 
 // Subscribe implements Pool. A relay that cannot be reached is retried until ctx
@@ -192,29 +254,85 @@ func (p *NostrPool) connect(ctx context.Context, url string) (*nostr.Relay, erro
 	}
 }
 
+// nextConnection returns a channel that closes when the pool connects to url the
+// next time.
+func (p *NostrPool) nextConnection(url string) <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.connected[url] == nil {
+		p.connected[url] = make(chan struct{})
+	}
+	return p.connected[url]
+}
+
+// announceConnection closes the channel that nextConnection returned for url.
+func (p *NostrPool) announceConnection(url string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.connected[url] != nil {
+		close(p.connected[url])
+		delete(p.connected, url)
+	}
+}
+
 // keepConnection connects to url and waits until the connection is lost or the
 // pool closes. Then it forgets c, so that the next connect tries again.
 func (p *NostrPool) keepConnection(url string, c *connection) {
-	relay, err := nostr.RelayConnect(p.ctx, url, nostr.RelayOptions{
+	relay := nostr.NewRelay(context.Background(), url, nostr.RelayOptions{
 		NoticeHandler: func(_ *nostr.Relay, notice string) {
 			p.log.Warn("notice from relay", "relay", url, "notice", notice)
 		},
 	})
-	// Closing also stops a goroutine that the library starts before connecting.
+	// Closing also stops a goroutine that NewRelay starts.
 	defer relay.Close()
 
-	c.relay, c.err = relay, err
+	c.relay, c.err = relay, relay.ConnectWithClient(p.ctx, p.client)
+	if c.err == nil {
+		p.announceConnection(url)
+	}
 	close(c.ready)
-	if err == nil {
-		select {
-		case <-relay.Context().Done():
-		case <-p.ctx.Done():
-		}
+	if c.err == nil {
+		p.watch(url, relay)
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.connections, url)
+}
+
+// watch returns when the connection is lost or stops working, or when the pool
+// closes.
+func (p *NostrPool) watch(url string, relay *nostr.Relay) {
+	for {
+		select {
+		case <-time.After(pingInterval):
+			if !p.answers(relay) {
+				p.log.Warn("the relay stopped answering, will reconnect", "relay", url)
+				return
+			}
+		case <-relay.Context().Done():
+			return
+		case <-p.ctx.Done():
+			return
+		}
+	}
+}
+
+// answers reports whether relay still answers requests. A relay can stop doing so
+// while the connection looks fine.
+func (p *NostrPool) answers(relay *nostr.Relay) bool {
+	ctx, cancel := context.WithTimeout(p.ctx, pingTimeout)
+	defer cancel()
+	nothing := nostr.Filter{IDs: []nostr.ID{{}}, LimitZero: true}
+	sub, err := relay.Subscribe(ctx, nothing, nostr.SubscriptionOptions{MaxWaitForEOSE: math.MaxInt64})
+	if err != nil {
+		return false
+	}
+	select {
+	case <-sub.EndOfStoredEvents:
+	case <-sub.Context.Done(): // timeout, lost connection, or the relay refused, which is an answer too
+	}
+	return ctx.Err() == nil && relay.IsConnected()
 }
 
 // subscription keeps one filter subscribed on one relay.
@@ -225,7 +343,10 @@ type subscription struct {
 	seen      *Dedup             // shared by all relays of one Subscribe call
 	events    chan<- nostr.Event // shared by all relays of one Subscribe call
 	confirmed chan<- struct{}    // gets one value, at the first EOSE
-	resuming  bool               // true after the first EOSE
+
+	isConfirmed bool
+	newest      nostr.Timestamp // of the events from this relay, never later than now
+	reconnected <-chan struct{} // closes when the pool has a newer connection than we used
 }
 
 // run subscribes, and subscribes again whenever the relay is lost, until ctx ends.
@@ -242,6 +363,8 @@ func (s *subscription) run(ctx context.Context) {
 		s.pool.log.Warn("not subscribed, will retry", "relay", s.url, "wait", wait, "error", err)
 		select {
 		case <-time.After(wait):
+		case <-s.reconnected:
+			// Publish reached the relay before us. The answer can come at once.
 		case <-ctx.Done():
 			return
 		}
@@ -255,15 +378,18 @@ func (s *subscription) follow(ctx context.Context) (live bool, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	s.reconnected = s.pool.nextConnection(s.url)
 	relay, err := s.pool.connect(ctx, s.url)
 	if err != nil {
 		return false, err
 	}
+	s.reconnected = s.pool.nextConnection(s.url)
 
+	// After a lost connection, do not ask for the whole session again. A filter
+	// without since wants all of history, so it stays as it is.
 	filter := s.filter
-	if s.resuming {
-		resumeFrom := nostr.Timestamp(time.Now().Add(-resumeWindow).Unix())
-		filter.Since = max(filter.Since, resumeFrom)
+	if filter.Since != 0 {
+		filter.Since = max(filter.Since, s.newest-resumeWindow)
 	}
 	sub, err := relay.Subscribe(ctx, filter, nostr.SubscriptionOptions{
 		// Turn off the library's fake EOSE. Subscribe has its own timeout.
@@ -285,6 +411,9 @@ func (s *subscription) follow(ctx context.Context) (live bool, err error) {
 				s.pool.log.Warn("dropped an event with a wrong id", "relay", s.url, "id", evt.ID)
 				continue
 			}
+			if evt.CreatedAt <= nostr.Now() {
+				s.newest = max(s.newest, evt.CreatedAt)
+			}
 			if !s.seen.Add(evt.ID) {
 				continue
 			}
@@ -295,8 +424,8 @@ func (s *subscription) follow(ctx context.Context) (live bool, err error) {
 			}
 		case <-sub.EndOfStoredEvents:
 			live = true
-			if !s.resuming {
-				s.resuming = true
+			if !s.isConfirmed {
+				s.isConfirmed = true
 				s.confirmed <- struct{}{}
 			}
 		case reason := <-sub.ClosedReason:

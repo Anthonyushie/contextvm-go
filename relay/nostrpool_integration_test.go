@@ -4,6 +4,7 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -31,39 +32,6 @@ func newTestPool(t *testing.T) *NostrPool {
 	p := NewNostrPool()
 	t.Cleanup(func() { p.Close() })
 	return p
-}
-
-// newTestEvent returns an event from a random key to recipient.
-func newTestEvent(t *testing.T, kind nostr.Kind, createdAt nostr.Timestamp, recipient nostr.PubKey, content string) nostr.Event {
-	t.Helper()
-	evt := nostr.Event{Kind: kind, CreatedAt: createdAt, Content: content, Tags: nostr.Tags{{"p", recipient.Hex()}}}
-	if err := evt.Sign(nostr.Generate()); err != nil {
-		t.Fatalf("signing event: %v", err)
-	}
-	return evt
-}
-
-func mustPublish(t *testing.T, p *NostrPool, urls []string, evt nostr.Event) {
-	t.Helper()
-	if err := p.Publish(t.Context(), urls, evt); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-}
-
-// expect fails unless want is the next event to arrive within the time limit.
-func expect(t *testing.T, events <-chan nostr.Event, want nostr.Event, limit time.Duration) {
-	t.Helper()
-	select {
-	case got, ok := <-events:
-		if !ok {
-			t.Fatalf("the channel closed before %q arrived", want.Content)
-		}
-		if got.ID != want.ID {
-			t.Fatalf("got event %q, want %q", got.Content, want.Content)
-		}
-	case <-time.After(limit):
-		t.Fatalf("event %q did not arrive within %v", want.Content, limit)
-	}
 }
 
 func TestNostrPoolDelivers(t *testing.T) {
@@ -170,9 +138,11 @@ func TestNostrPoolPublishFailures(t *testing.T) {
 		t.Errorf("one relay accepted the event, but Publish failed: %v", err)
 	}
 
-	err := p.Publish(t.Context(), dead, evt)
-	if err == nil {
-		t.Fatal("Publish succeeded without a relay")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	err := p.Publish(ctx, dead, evt)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Publish without a relay: error = %v, want context.DeadlineExceeded", err)
 	}
 	for _, url := range dead {
 		if !strings.Contains(err.Error(), url) {

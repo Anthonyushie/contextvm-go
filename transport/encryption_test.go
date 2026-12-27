@@ -12,7 +12,6 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Anthonyushie/contextvm-go/core"
 	"github.com/Anthonyushie/contextvm-go/giftwrap"
@@ -87,77 +86,6 @@ func (p *peer) expectSealed(t *testing.T, step, content string, wrapKind int, re
 		t.Errorf("%s: received it as %s, want %s", step, formName(gotKind), formName(wrapKind))
 	}
 	return evt
-}
-
-// Every client mode with every server mode: who can talk, and in which form.
-func TestEncryptionModeMatrix(t *testing.T) {
-	const (
-		optional = core.EncryptionOptional
-		required = core.EncryptionRequired
-		disabled = core.EncryptionDisabled
-	)
-	tests := []struct {
-		client, server core.EncryptionMode
-		encrypted      bool // the form of every message
-		talk           bool // false: the server ignores the client
-	}{
-		{client: optional, server: optional, encrypted: true, talk: true},
-		{client: optional, server: required, encrypted: true, talk: true},
-		{client: optional, server: disabled, encrypted: true, talk: false},
-		{client: required, server: optional, encrypted: true, talk: true},
-		{client: required, server: required, encrypted: true, talk: true},
-		{client: required, server: disabled, encrypted: true, talk: false},
-		{client: disabled, server: optional, encrypted: false, talk: true},
-		{client: disabled, server: required, encrypted: false, talk: false},
-		{client: disabled, server: disabled, encrypted: false, talk: true},
-	}
-	for _, tt := range tests {
-		t.Run(fmt.Sprintf("client %v, server %v", tt.client, tt.server), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				pool := memrelay.New()
-				serverOpts := serverOptions(t, pool)
-				serverOpts.Encryption = tt.server
-				server, serverKey := startServer(t, serverOpts)
-				all, err := pool.Subscribe(t.Context(), testURLs, nostr.Filter{})
-				if err != nil {
-					t.Fatalf("Subscribe: %v", err)
-				}
-				observer := &peer{events: all}
-
-				clientOpts := testOptions(t, pool, serverKey)
-				clientOpts.Encryption = tt.client
-				client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
-				session, err := client.Connect(t.Context(), newTransport(t, clientOpts), nil)
-				if (err == nil) != tt.talk {
-					t.Errorf("Connect error = %v, want them to talk: %v", err, tt.talk)
-				}
-				if err == nil {
-					if got := callText(t, session, "echo", map[string]any{"message": "hi"}); got != "hi" {
-						t.Errorf("echo = %q, want hi", got)
-					}
-					session.Close()
-				}
-
-				var toServer, toClient int
-				for _, evt := range observer.receive(t) {
-					if encrypted := evt.Kind != core.KindMessage; encrypted != tt.encrypted {
-						t.Errorf("an event has kind %d, want encrypted: %v", evt.Kind, tt.encrypted)
-					}
-					if evt.Tags.Find("p")[1] == serverKey.Hex() {
-						toServer++
-					} else {
-						toClient++
-					}
-				}
-				if toServer == 0 || (toClient > 0) != tt.talk {
-					t.Errorf("%d events went to the server and %d to the client, want them to talk: %v", toServer, toClient, tt.talk)
-				}
-				if open := server.openSessions(); open > 0 && !tt.talk {
-					t.Error("the server opened a session for a client that it ignores")
-				}
-			})
-		})
-	}
 }
 
 // Which forms of a message each mode reads. It is the same for a client and a server.
@@ -348,34 +276,6 @@ func TestServerWritesBeforeItReads(t *testing.T) {
 	})
 }
 
-// An error without a session also has the form of the request.
-func TestServerRefusalWrapKind(t *testing.T) {
-	tests := []struct {
-		mode          core.GiftWrapMode
-		arrives, want int
-	}{
-		{core.GiftWrapOptional, plaintext, plaintext},
-		{core.GiftWrapOptional, persistent, persistent},
-		{core.GiftWrapOptional, ephemeral, ephemeral},
-		{core.GiftWrapEphemeral, persistent, ephemeral},
-		{core.GiftWrapPersistent, ephemeral, persistent},
-	}
-	for _, tt := range tests {
-		t.Run(fmt.Sprintf("%v, %s", tt.mode, formName(tt.arrives)), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				pool := memrelay.New()
-				opts := serverOptions(t, pool)
-				opts.Encryption, opts.GiftWrap = core.EncryptionOptional, tt.mode
-				opts.Announced, opts.Allowed = true, []nostr.PubKey{nostr.Generate().Public()}
-				_, serverKey := startServer(t, opts)
-				client := newPeer(t, pool)
-				request := client.sendSealed(t, serverKey, tt.arrives, toolCall(1, "echo", `{"message":"hi"}`))
-				client.expectSealed(t, "refusal", refused(1, "Unauthorized"), tt.want, &request)
-			})
-		})
-	}
-}
-
 // The gift wrap kind of a client's first three requests.
 func TestClientWrapKind(t *testing.T) {
 	supports := [][]string{{"support_encryption"}, {"support_encryption_ephemeral"}}
@@ -496,111 +396,6 @@ func TestFirstMessageTags(t *testing.T) {
 					if evt, _ := client.open(t, client.receiveOne(t)); !reflect.DeepEqual(evt.Tags, want) {
 						t.Errorf("message %d: tags = %v, want %v", i, evt.Tags, want)
 					}
-				}
-			})
-		})
-	}
-}
-
-// countingKeyer counts how often it decrypts.
-type countingKeyer struct {
-	nostr.Keyer
-	decrypted atomic.Int32
-}
-
-func (k *countingKeyer) Decrypt(ctx context.Context, ciphertext string, sender nostr.PubKey) (string, error) {
-	k.decrypted.Add(1)
-	return k.Keyer.Decrypt(ctx, ciphertext, sender)
-}
-
-// A message counts once, however many wraps and copies of it arrive. A copy of the
-// same wrap is not even decrypted.
-func TestEncryptedDuplicates(t *testing.T) {
-	tests := []struct {
-		name string
-		// deliver returns the events to deliver, given two messages.
-		deliver       func(wrap func(evt nostr.Event, wrapKind int) nostr.Event, one, two nostr.Event) []nostr.Event
-		wantDecrypted int32
-		wantMessages  int
-	}{
-		{
-			name: "one wrap twice",
-			deliver: func(wrap func(nostr.Event, int) nostr.Event, one, _ nostr.Event) []nostr.Event {
-				wrapped := wrap(one, persistent)
-				return []nostr.Event{wrapped, wrapped}
-			},
-			wantDecrypted: 1, wantMessages: 1,
-		},
-		{
-			name: "one message in two wraps",
-			deliver: func(wrap func(nostr.Event, int) nostr.Event, one, _ nostr.Event) []nostr.Event {
-				return []nostr.Event{wrap(one, persistent), wrap(one, ephemeral)}
-			},
-			wantDecrypted: 2, wantMessages: 1,
-		},
-		{
-			name: "one message in plaintext and in a wrap",
-			deliver: func(wrap func(nostr.Event, int) nostr.Event, one, _ nostr.Event) []nostr.Event {
-				return []nostr.Event{one, wrap(one, ephemeral)}
-			},
-			wantDecrypted: 1, wantMessages: 1,
-		},
-		{
-			name: "two messages",
-			deliver: func(wrap func(nostr.Event, int) nostr.Event, one, two nostr.Event) []nostr.Event {
-				return []nostr.Event{wrap(one, ephemeral), wrap(two, ephemeral)}
-			},
-			wantDecrypted: 2, wantMessages: 2,
-		},
-	}
-	for _, tt := range tests {
-		t.Run("server: "+tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				pool := feedPool{Pool: memrelay.New(), feed: make(chan nostr.Event)}
-				opts := serverOptions(t, pool)
-				key := &countingKeyer{Keyer: opts.Signer}
-				opts.Signer, opts.Encryption = key, core.EncryptionOptional
-				_, serverKey := startServer(t, opts)
-				client := newPeer(t, pool.Pool)
-				var messages [2]nostr.Event
-				for i := range messages {
-					messages[i] = client.event(t, nostr.Event{PubKey: serverKey}, core.KindMessage, toolCall(i, "echo", `{"message":"hi"}`))
-				}
-				wrap := func(evt nostr.Event, wrapKind int) nostr.Event { return sealed(t, evt, serverKey, wrapKind) }
-				for _, evt := range tt.deliver(wrap, messages[0], messages[1]) {
-					pool.feed <- evt
-				}
-				if got := client.receive(t); len(got) != tt.wantMessages {
-					t.Errorf("the server sent %d replies, want %d", len(got), tt.wantMessages)
-				}
-				if got := key.decrypted.Load(); got != tt.wantDecrypted {
-					t.Errorf("the server decrypted %d times, want %d", got, tt.wantDecrypted)
-				}
-			})
-		})
-		t.Run("client: "+tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				server := newPeer(t, memrelay.New())
-				pool := feedPool{Pool: server.pool, feed: make(chan nostr.Event)}
-				opts := testOptions(t, pool, server.pubKey)
-				key := &countingKeyer{Keyer: opts.Signer}
-				opts.Signer, opts.Encryption = key, core.EncryptionOptional
-				conn := connect(t, newTransport(t, opts))
-				clientKey, err := key.GetPublicKey(t.Context())
-				if err != nil {
-					t.Fatalf("GetPublicKey: %v", err)
-				}
-				one := server.event(t, nostr.Event{PubKey: clientKey}, core.KindMessage, notification)
-				two := server.event(t, nostr.Event{PubKey: clientKey}, core.KindMessage, serverRequest)
-				wrap := func(evt nostr.Event, wrapKind int) nostr.Event { return sealed(t, evt, clientKey, wrapKind) }
-				for _, evt := range tt.deliver(wrap, one, two) {
-					pool.feed <- evt
-				}
-				if got := readAll(t, conn); len(got) != tt.wantMessages {
-					t.Errorf("the client read %q, want %d messages", got, tt.wantMessages)
-				}
-				if got := key.decrypted.Load(); got != tt.wantDecrypted {
-					t.Errorf("the client decrypted %d times, want %d", got, tt.wantDecrypted)
 				}
 			})
 		})

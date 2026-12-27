@@ -155,34 +155,62 @@ func TestConformanceServer_Allowed(t *testing.T) {
 	}
 }
 
-// src/transport/nostr-server-transport.test.ts: "should include common tags in initialize response"
+// src/transport/nostr-server-transport.test.ts: "should include common tags in initialize response" and
+// "should include support_encryption_ephemeral tag in initialize response when giftWrapMode is EPHEMERAL"
 func TestConformanceServer_CommonTags(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		pool := memrelay.New()
-		opts := serverOptions(t, pool)
-		opts.Info = ServerInfo{
-			Name:    "Test Server",
-			About:   "A test server for CTXVM",
-			Website: "http://localhost",
-			Picture: "http://localhost/logo.png",
-		}
-		_, serverKey := startServer(t, opts)
-		client := newPeer(t, pool)
-		request := client.send(t, serverKey, initialize)
+	tests := []struct {
+		name     string
+		info     ServerInfo
+		wrapMode core.GiftWrapMode
+		arrives  int // the form of the client's messages
+		want     nostr.Tags
+	}{
+		{
+			name: "all common tags",
+			info: ServerInfo{
+				Name:    "Test Server",
+				About:   "A test server for CTXVM",
+				Website: "http://localhost",
+				Picture: "http://localhost/logo.png",
+			},
+			wrapMode: core.GiftWrapOptional,
+			arrives:  plaintext,
+			want: nostr.Tags{
+				{"name", "Test Server"},
+				{"about", "A test server for CTXVM"},
+				{"website", "http://localhost"},
+				{"picture", "http://localhost/logo.png"},
+				{"support_encryption"},
+				{"support_encryption_ephemeral"},
+			},
+		},
+		{
+			name:     "ephemeral gift wraps",
+			info:     ServerInfo{Name: "Test Server"},
+			wrapMode: core.GiftWrapEphemeral,
+			arrives:  ephemeral,
+			want:     nostr.Tags{{"name", "Test Server"}, {"support_encryption"}, {"support_encryption_ephemeral"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := memrelay.New()
+				opts := serverOptions(t, pool)
+				opts.Encryption, opts.GiftWrap = core.EncryptionOptional, tt.wrapMode
+				opts.Info = tt.info
+				_, serverKey := startServer(t, opts)
+				client := newPeer(t, pool)
+				request := client.sendSealed(t, serverKey, tt.arrives, initialize)
 
-		reply := client.receiveOne(t)
-		want := nostr.Tags{
-			{"p", client.pubKey.Hex()},
-			eTag(request),
-			{"name", "Test Server"},
-			{"about", "A test server for CTXVM"},
-			{"website", "http://localhost"},
-			{"picture", "http://localhost/logo.png"},
-		}
-		if !strings.Contains(reply.Content, `"protocolVersion"`) || !reflect.DeepEqual(reply.Tags, want) {
-			t.Errorf("received %s with the tags %v, want an initialize result with %v", reply.Content, reply.Tags, want)
-		}
-	})
+				reply, _ := client.open(t, client.receiveOne(t))
+				want := append(nostr.Tags{{"p", client.pubKey.Hex()}, eTag(request)}, tt.want...)
+				if !strings.Contains(reply.Content, `"protocolVersion"`) || !reflect.DeepEqual(reply.Tags, want) {
+					t.Errorf("received %s with the tags %v, want an initialize result with %v", reply.Content, reply.Tags, want)
+				}
+			})
+		})
+	}
 }
 
 // src/transport/nostr-server-transport.test.ts: "should send correlated notifications (with e tag) via

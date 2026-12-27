@@ -21,12 +21,12 @@ Each milestone section below gets a table with these columns.
 
 ## M1: client transport
 
-123 cases: 64 passing, 40 later, 19 skipped. File paths start in `src/`.
+123 cases: 71 passing, 33 later, 19 skipped. File paths start in `src/`.
 
 Exceptions:
 
 1. `ClientOptions.ServerPubKey` is a `nostr.PubKey`, so programs read npub, nprofile and hex themselves, as `examples/client` does. Its error does not repeat the input, because that can be a secret key.
-2. We remember the last 40,000 event ids. TypeScript forgets ids that are 30 minutes older than the newest event.
+2. We remember the last 40,000 event ids. TypeScript forgets ids that are 30 minutes older than the newest event. So if more than 40,000 messages arrive in 30 minutes and the connection to a relay drops, the relay can send stored gift wraps (kind 1059) that we have forgotten, and we handle those messages twice.
 3. TypeScript limits how many requests can wait and drops the oldest without an answer. Ours have no such limit: each one ends with an error response after `ClientOptions.Timeout`.
 4. TypeScript makes a random key when the private key is missing. `signer.New` returns an error, so a missing setting is noticed. `signer.Generate` makes a random key.
 5. TypeScript tries to publish forever while no relay answers. `ClientTransport` gives up after `ClientOptions.Timeout`, or when the response arrives without a confirmation from the relay.
@@ -54,7 +54,7 @@ Exceptions:
 | `transport/nostr-client-transport.test.ts` | keeps later tools/list cap tags out of the learned baseline event | later |  | CEP-8 and CEP-35 |
 | `transport/nostr-client-transport.test.ts` | preserves initialize baseline metadata after later tools/list responses | later |  | CEP-8 and CEP-35 |
 | `transport/nostr-client-transport.test.ts` | learns discovery tags from first stateless server response | later |  | CEP-35 and stateless mode |
-| `transport/nostr-client-transport.test.ts` | learns discovery tags from first stateless response with progress token | later |  | M3: encryption, CEP-35 and stateless mode |
+| `transport/nostr-client-transport.test.ts` | learns discovery tags from first stateless response with progress token | later |  | CEP-35 and stateless mode |
 | `transport/nostr-client-transport.test.ts` | onmessageWithContext is an own instance property (regression: ES2018 field without initialiser is not an own property) | skip |  | About JavaScript class fields |
 | `transport/nostr-client-transport.test.ts` | accepts npub as serverPubkey input and normalizes it to hex | passing | `TestConformanceClient_ServerPubKey` | In `examples/client`: exception 1 |
 | `transport/nostr-client-transport.test.ts` | accepts nprofile as serverPubkey input and normalizes it to hex | passing | `TestConformanceClient_ServerPubKey` | In `examples/client`: exception 1 |
@@ -72,19 +72,19 @@ Exceptions:
 | `transport/nostr-client-transport.test.ts` | prefers discovery relays over fallback relays when discovery resolves first | later |  | M4, CEP-17: choosing relays |
 | `transport/nostr-client-transport.test.ts` | uses fallback relays when CEP-17 discovery returns no operational relays | later |  | M4, CEP-17: choosing relays |
 | `transport/nostr-client-transport.test.ts` | uses CEP-17 discovered relays even when fallback relays connect first | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-transport-deduplication.test.ts` | client: decrypts only once for duplicate gift-wrap deliveries | later |  | M3: encryption |
-| `transport/nostr-transport-deduplication.test.ts` | client: decrypts ephemeral gift wrap kind as well | later |  | M3: encryption (CEP-19) |
+| `transport/nostr-transport-deduplication.test.ts` | client: decrypts only once for duplicate gift-wrap deliveries | passing | `TestConformanceDeduplication_GiftWraps` |  |
+| `transport/nostr-transport-deduplication.test.ts` | client: decrypts ephemeral gift wrap kind as well | passing | `TestConformanceDeduplication_GiftWraps` |  |
 | `transport/nostr-transport-deduplication.test.ts` | client: drops duplicate plain inbound deliveries before dispatch | passing | `TestConformanceDeduplication_Client` |  |
 | `transport/nostr-transport-deduplication.test.ts` | client: does not let a bad-signature copy suppress the genuine plain event | passing | `TestConformanceDeduplication_BadSignatureCopy` | In `relay`: our `Pool` checks signatures |
-| `transport/nostr-transport-deduplication.test.ts` | client: processes a decrypted inner event only once even if delivered in multiple gift-wrap envelopes | later |  | M3: encryption |
-| `transport/nostr-transport-deduplication.test.ts` | server: decrypts only once for duplicate gift-wrap deliveries | later |  | M3: encryption |
-| `transport/nostr-transport-deduplication.test.ts` | server: decrypts ephemeral gift wrap kind as well | later |  | M3: encryption (CEP-19) |
-| `transport/nostr-transport-deduplication.test.ts` | server: retains earliest inner event across >20,000 events within 30-minute window even after outer LRU eviction | later |  | M3: encryption |
+| `transport/nostr-transport-deduplication.test.ts` | client: processes a decrypted inner event only once even if delivered in multiple gift-wrap envelopes | passing | `TestConformanceDeduplication_GiftWraps` |  |
+| `transport/nostr-transport-deduplication.test.ts` | server: decrypts only once for duplicate gift-wrap deliveries | passing | `TestConformanceDeduplication_GiftWraps` |  |
+| `transport/nostr-transport-deduplication.test.ts` | server: decrypts ephemeral gift wrap kind as well | passing | `TestConformanceDeduplication_GiftWraps` |  |
+| `transport/nostr-transport-deduplication.test.ts` | server: retains earliest inner event across >20,000 events within 30-minute window even after outer LRU eviction | passing | `TestConformanceDeduplication_ManyMessages` | Up to 40,000 events: exception 2 |
 | `transport/nostr-transport-deduplication.test.ts` | server & client: quiet-period wall-clock advance (>2 hours) does not expire retained events | passing | `TestConformanceDeduplication_Client`, `TestConformanceDeduplication_Server` |  |
 | `transport/nostr-transport-deduplication.test.ts` | server: watermark advance evicts entries older than RESUBSCRIBE_SINCE_GUARD_SECONDS | skip |  | Checks the private cache, which we limit by count: exception 2 |
-| `transport/nostr-transport-deduplication.test.ts` | server: NIP-59 randomized outer timestamps do not control inner event retention | later |  | M3: encryption |
+| `transport/nostr-transport-deduplication.test.ts` | server: NIP-59 randomized outer timestamps do not control inner event retention | passing | `TestConformanceDeduplication_WrapTimestamps` |  |
 | `transport/nostr-transport-deduplication.test.ts` | server & client: skewed-clock events (>30 minutes behind watermark) are still accepted | passing | `TestConformanceDeduplication_Client`, `TestConformanceDeduplication_Server` |  |
-| `transport/nostr-transport-deduplication.test.ts` | server & client: invalid-signature events neither advance watermark nor enter dedup cache | passing | `TestConformanceRelayPool_ResumePoint`, `TestConformanceDeduplication_BadSignatureCopy`, `TestConformanceDeduplication_Server` | Plaintext; the client half is in `relay`. Gift wraps: M3 |
+| `transport/nostr-transport-deduplication.test.ts` | server & client: invalid-signature events neither advance watermark nor enter dedup cache | passing | `TestConformanceRelayPool_ResumePoint`, `TestConformanceDeduplication_BadSignatureCopy`, `TestConformanceDeduplication_Server`, `TestConformanceInnerEvent_Signature` | The client half is in `relay` |
 | `transport/nostr-transport-deduplication.test.ts` | server: a valid future-dated event keeps earlier IDs remembered and replays suppressed | passing | `TestConformanceDeduplication_Server` |  |
 | `transport/nostr-client/correlation-store.test.ts` | stores request with eventId | passing | `TestConformanceCorrelation_Response` |  |
 | `transport/nostr-client/correlation-store.test.ts` | stores initialize request flag | passing | `TestConformanceCorrelation_Response` |  |
@@ -159,7 +159,7 @@ Exceptions:
 
 ## M2: server
 
-109 cases: 36 passing, 34 later, 39 skipped. File paths start in `src/`. The server cases of `transport/base-nostr-transport.test.ts` and `transport/nostr-transport-deduplication.test.ts` are in the M1 table.
+109 cases: 42 passing, 28 later, 39 skipped. File paths start in `src/`. The server cases of `transport/base-nostr-transport.test.ts` and `transport/nostr-transport-deduplication.test.ts` are in the M1 table.
 
 Exceptions:
 
@@ -192,8 +192,8 @@ Exceptions:
 | `transport/nostr-server-transport.test.ts` | should expose inbound request event to tool handler via _meta.requestEventId when injectRequestEventId is enabled | skip |  | `injectRequestEventId` is an option we do not offer: exception 3 |
 | `transport/nostr-server-transport.test.ts` | should not inject request event id when request event injection is disabled | passing | `TestConformanceServer_NothingInjected` |  |
 | `transport/nostr-server-transport.test.ts` | should clean up dropped inbound request routes immediately when middleware does not forward | skip |  | `inboundMiddleware` is an option we do not offer: exception 3 |
-| `transport/nostr-server-transport.test.ts` | should include common tags in initialize response | passing | `TestConformanceServer_CommonTags` | Without `support_encryption`: M3.C |
-| `transport/nostr-server-transport.test.ts` | should include support_encryption_ephemeral tag in initialize response when giftWrapMode is EPHEMERAL | later |  | M3.C: encryption (CEP-19) |
+| `transport/nostr-server-transport.test.ts` | should include common tags in initialize response | passing | `TestConformanceServer_CommonTags` |  |
+| `transport/nostr-server-transport.test.ts` | should include support_encryption_ephemeral tag in initialize response when giftWrapMode is EPHEMERAL | passing | `TestConformanceServer_CommonTags` |  |
 | `transport/nostr-server-transport.test.ts` | should delete announcements per-kind without cross-kind accumulation | later |  | M4, CEP-6: deleting announcements |
 | `transport/nostr-server-transport.test.ts` | should send correlated notifications (with e tag) via sendNotification() | passing | `TestConformanceServer_CorrelatedNotification` | With progress. Payment notifications: M6 |
 | `transport/nostr-server-transport.test.ts` | removes the client session after an open-stream probe timeout abort | later |  | CEP-41: open streams |
@@ -209,11 +209,11 @@ Exceptions:
 | `transport/nostr-server-transport.auth.test.ts` | should allow capability exclusion when dynamic exclusion callback matches | skip |  | `isCapabilityExcluded` is an option we do not offer: exception 3 |
 | `transport/nostr-server-transport.dedup-response.test.ts` | publishes at most once when send() is called concurrently with the same response id | passing | `TestConformanceResponses_SentOnce` |  |
 | `transport/nostr-server-transport.dedup-response.test.ts` | re-registers the route when response publish fails so a retry can succeed | passing | `TestConformanceResponses_RetryAfterFailure` |  |
-| `transport/nostr-server-transport.dedup-response.test.ts` | processes a decrypted inner request only once even if delivered in multiple gift-wrap envelopes | later |  | M3.C: encryption |
+| `transport/nostr-server-transport.dedup-response.test.ts` | processes a decrypted inner request only once even if delivered in multiple gift-wrap envelopes | passing | `TestConformanceDeduplication_GiftWraps` |  |
 | `transport/nostr-server-transport.dedup-response.test.ts` | processes an unencrypted request only once when several relays deliver it | passing | `TestConformanceDeduplication_Server` |  |
 | `transport/nostr-server-transport.dedup-response.test.ts` | does not let a bad-signature copy suppress the genuine unencrypted request | passing | `TestConformanceDeduplication_Server` |  |
 | `transport/nostr-server-transport.dedup-response.test.ts` | still processes distinct unencrypted requests with identical payloads | passing | `TestConformanceDeduplication_Server` |  |
-| `transport/nostr-server-transport.dedup-response.test.ts` | accepts ephemeral gift wrap envelopes (21059) when encryption is required | later |  | M3.C: encryption (CEP-19) |
+| `transport/nostr-server-transport.dedup-response.test.ts` | accepts ephemeral gift wrap envelopes (21059) when encryption is required | passing | `TestConformanceInnerEvent_Signature` |  |
 | `transport/nostr-server-transport.dedup-response.test.ts` | sends common discovery tags only on the first oversized response frame | later |  | CEP-22: oversized payloads |
 | `transport/nostr-server-transport.dedup-response.test.ts` | proactively switches to oversized transfer based on final published event size | later |  | CEP-22: oversized payloads |
 | `transport/nostr-transport-reconnection.test.ts` | should handle relay restart and continue processing requests | passing | `TestConformanceReconnection_RelayOutage` | In `relay`, which has the fake relay |
@@ -275,17 +275,36 @@ Exceptions:
 | `transport/capability-negotiator.test.ts` | getRequestedPaymentInteraction reflects the negotiated mode | later |  | M6, CEP-8: payment interaction |
 | `transport/capability-negotiator.test.ts` | emits payment_interaction=transparent so a downgrade intent is distinguishable from no preference | later |  | M6, CEP-8: payment interaction |
 | `transport/capability-negotiator.test.ts` | setPaymentInteraction to a different mode re-emits the tag (mid-session upsert) | later |  | M6, CEP-8: payment interaction |
-| `transport/capability-negotiator.test.ts` | returns undefined for unencrypted replies regardless of policy | later |  | M3.C: encryption (CEP-19) |
-| `transport/capability-negotiator.test.ts` | pins the wrap kind under EPHEMERAL and PERSISTENT policies | later |  | M3.C: encryption (CEP-19) |
-| `transport/capability-negotiator.test.ts` | mirrors the request wrap kind under OPTIONAL policy | later |  | M3.C: encryption (CEP-19) |
+| `transport/capability-negotiator.test.ts` | returns undefined for unencrypted replies regardless of policy | passing | `TestConformanceEncryption_MirrorsWrapKind` | The reply is in plaintext too |
+| `transport/capability-negotiator.test.ts` | pins the wrap kind under EPHEMERAL and PERSISTENT policies | passing | `TestConformanceEncryption_MirrorsWrapKind` |  |
+| `transport/capability-negotiator.test.ts` | mirrors the request wrap kind under OPTIONAL policy | passing | `TestConformanceEncryption_MirrorsWrapKind` | A gift wrap without a known kind does not exist here |
 
 ## M3: encryption
+
+14 cases: 14 passing. File paths start in `src/`. The encryption cases of `transport/nostr-transport-deduplication.test.ts` are in the M1 table. Those of `transport/nostr-server-transport.test.ts`, `transport/nostr-server-transport.dedup-response.test.ts` and `transport/capability-negotiator.test.ts` are in the M2 table.
 
 Exceptions:
 
 1. The gift-wrap mode only decides which kind we send. TypeScript also ignores wraps of the other kind. We accept both, as CEP-19 advises, so a client in optional mode, which starts with kind 1059, can reach a server in ephemeral mode.
 2. The TypeScript client reads plaintext when its mode is required, and gift wraps when it is disabled. Ours ignores them, as both servers do.
 3. We drop a gift wrap when the message inside is not kind 25910, or has `p` tags that all name someone else. TypeScript checks neither, so whoever receives a message can wrap it again for another server, which then takes it as sent to itself.
+
+| TypeScript file | Case | Status | Go test | Notes |
+| --- | --- | --- | --- | --- |
+| `transport/nostr-transport-encryption.test.ts` | should connect successfully with OPTIONAL encryption on both ends | passing | `TestConformanceEncryption_Modes` |  |
+| `transport/nostr-transport-encryption.test.ts` | should connect with REQUIRED (client) and OPTIONAL (server) | passing | `TestConformanceEncryption_Modes` |  |
+| `transport/nostr-transport-encryption.test.ts` | should connect with OPTIONAL (client) and REQUIRED (server) | passing | `TestConformanceEncryption_Modes` |  |
+| `transport/nostr-transport-encryption.test.ts` | should connect with REQUIRED on both ends | passing | `TestConformanceEncryption_Modes` |  |
+| `transport/nostr-transport-encryption.test.ts` | should fail to connect if client requires encryption and server disables it | passing | `TestConformanceEncryption_Modes` |  |
+| `transport/nostr-transport-encryption.test.ts` | should connect successfully if both client and server have encryption disabled | passing | `TestConformanceEncryption_Modes` |  |
+| `transport/nostr-transport-encryption.test.ts` | should fail to connect if client encryption is disabled and server requires it | passing | `TestConformanceEncryption_Modes` |  |
+| `transport/nostr-transport-encryption.test.ts` | should mirror the format of the request in EncryptionMode.OPTIONAL: client encryption is disabled | passing | `TestConformanceEncryption_Modes` |  |
+| `transport/nostr-transport-encryption.test.ts` | should mirror the format of the request in EncryptionMode.OPTIONAL: client encryption is required | passing | `TestConformanceEncryption_Modes` |  |
+| `transport/nostr-transport-encryption.test.ts` | client optional should use kind 21059 when server advertises support_encryption_ephemeral | passing | `TestConformanceEncryption_WrapKinds` | As in the TypeScript test, both are in ephemeral mode |
+| `transport/nostr-transport-encryption.test.ts` | stateless client optional should switch to kind 21059 after first server response advertises support_encryption_ephemeral | passing | `TestConformanceEncryption_WrapKinds` | Requests without a handshake. Emulating the handshake is part of stateless mode |
+| `transport/nostr-transport-encryption.test.ts` | server optional should switch first response to kind 21059 when client first request advertises support_encryption_ephemeral | passing | `TestConformanceEncryption_WrapKinds` | Requests without a handshake |
+| `transport/nostr-server-transport.inner-event-verification.test.ts` | rejects a decrypted inner event with an invalid signature | passing | `TestConformanceInnerEvent_Signature` |  |
+| `transport/nostr-server-transport.inner-event-verification.test.ts` | accepts a decrypted inner event with a valid signature | passing | `TestConformanceInnerEvent_Signature` |  |
 
 ## M4: discovery
 

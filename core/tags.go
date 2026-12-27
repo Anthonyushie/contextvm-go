@@ -39,3 +39,13 @@ func ServerInfoTags(name, about, website, picture string) [][]string {
 	}
 	return tags
 }
+
+// ServerInfo describes a server to its clients. Empty fields are not sent.
+type ServerInfo struct{ Name, About, Website, Picture string }
+
+// CommonTags returns the tags that a server puts on its first message to each client
+// and on its announcement: what it is, and what it supports.
+func CommonTags(info ServerInfo, mode EncryptionMode, wrapMode GiftWrapMode) [][]string {
+	tags := ServerInfoTags(info.Name, info.About, info.Website, info.Picture)
+	return append(tags, CapabilityTags(mode, wrapMode)...)
+}

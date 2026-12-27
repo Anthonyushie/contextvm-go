@@ -1691,6 +1691,144 @@ func TestServerShutdownLimit(t *testing.T) {
 	}
 }
 
+// announcementPool holds back announcements and deletions until up is closed.
+type announcementPool struct {
+	relay.Pool
+	up chan struct{}
+}
+
+func (p *announcementPool) Publish(ctx context.Context, urls []string, evt nostr.Event) error {
+	if evt.Kind != core.KindMessage {
+		select {
+		case <-p.up:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return p.Pool.Publish(ctx, urls, evt)
+}
+
+// An announced server publishes what it offers at the start and deletes it at the end.
+// Relays that do not answer delay neither its clients nor, for long, its end.
+func TestServerAnnounces(t *testing.T) {
+	const never = -1
+	announcement := []string{"11316 name support_encryption support_encryption_ephemeral", "11317"}
+	tests := []struct {
+		name      string
+		private   bool          // not announced
+		onSession bool          // OnSession instead of MCPServer
+		up        time.Duration // when the relay takes the first announcement
+		want      []string      // kind and tag names of each announcement
+		waits     time.Duration // how long Run goes on after its context ended
+		wantLog   string
+	}{
+		{name: "announced", want: announcement, wantLog: "server is announced"},
+		{name: "not announced", private: true},
+		{name: "nothing to announce", onSession: true, wantLog: "MCPServer is missing"},
+		{name: "the relay answers late", up: time.Hour, want: announcement, wantLog: "server is announced"},
+		{name: "the relay never answers", up: never, waits: 4 * time.Second, wantLog: "could not delete the announcements"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := &announcementPool{Pool: memrelay.New(), up: make(chan struct{})}
+				if tt.up == 0 {
+					close(pool.up)
+				}
+				opts := serverOptions(t, pool)
+				opts.Announced, opts.Info.Name, opts.Encryption = !tt.private, "My server", core.EncryptionOptional
+				if tt.onSession {
+					backend := opts.MCPServer
+					opts.MCPServer = nil
+					opts.OnSession = func(ctx context.Context, _ nostr.PubKey, transport mcp.Transport, _ bool) error {
+						_, err := backend.Connect(ctx, transport, &mcp.ServerSessionOptions{State: statelessState()})
+						return err
+					}
+				}
+				var logs strings.Builder
+				opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+				server, err := NewServer(opts)
+				if err != nil {
+					t.Fatalf("NewServer: %v", err)
+				}
+				serverKey, err := opts.Signer.GetPublicKey(t.Context())
+				if err != nil {
+					t.Fatalf("GetPublicKey: %v", err)
+				}
+				events, err := pool.Subscribe(t.Context(), testURLs, nostr.Filter{
+					Authors: []nostr.PubKey{serverKey},
+					Kinds:   []nostr.Kind{core.KindServerAnnouncement, core.KindToolsList, core.KindResourcesList, core.KindResourceTemplatesList, core.KindPromptsList, core.KindDeletion},
+				})
+				if err != nil {
+					t.Fatalf("Subscribe: %v", err)
+				}
+				received := func() []nostr.Event {
+					watcher := &peer{events: events}
+					return watcher.receive(t)
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- server.Run(ctx) }()
+				synctest.Wait()
+
+				// Clients do not have to wait for the announcement.
+				client := newPeer(t, pool)
+				client.send(t, serverKey, toolCall(1, "echo", `{"message":"hi"}`))
+				if got := client.receiveOne(t).Content; got != toolResult(1, "hi") {
+					t.Errorf("received %q", got)
+				}
+				if tt.up > 0 {
+					if got := received(); len(got) != 0 {
+						t.Errorf("announced %q too early", contents(got))
+					}
+					time.Sleep(tt.up)
+					close(pool.up)
+				}
+
+				var got, ids []string
+				for _, evt := range received() {
+					names := []string{fmt.Sprint(int(evt.Kind))}
+					for _, tag := range evt.Tags {
+						names = append(names, tag[0])
+					}
+					got = append(got, strings.Join(names, " "))
+					ids = append(ids, evt.ID.Hex())
+				}
+				if !slices.Equal(got, tt.want) {
+					t.Errorf("announced %q, want %q", got, tt.want)
+				}
+
+				start := time.Now()
+				cancel()
+				if err := <-done; err != nil {
+					t.Errorf("Run: %v", err)
+				}
+				if waited := time.Since(start); waited != tt.waits {
+					t.Errorf("Run returned after %v, want %v", waited, tt.waits)
+				}
+				var deleted []string
+				for _, evt := range received() {
+					if evt.Kind != core.KindDeletion || evt.Content != "Service offline" || len(evt.Tags) != 1 {
+						t.Errorf("the last events include %v", evt)
+						continue
+					}
+					deleted = append(deleted, evt.Tags[0][1])
+				}
+				slices.Sort(ids)
+				slices.Sort(deleted) // deletions are sent at the same time
+				if !slices.Equal(deleted, ids) {
+					t.Errorf("deleted %q, want %q", deleted, ids)
+				}
+				if tt.wantLog != "" && !strings.Contains(logs.String(), tt.wantLog) {
+					t.Errorf("the log does not say %q: %s", tt.wantLog, logs.String())
+				}
+			})
+		})
+	}
+}
+
 // Run leaves no goroutine behind, however its sessions ended. The other tests in
 // this file check that too: synctest.Test fails when a goroutine never ends.
 func TestServerLeaksNoGoroutines(t *testing.T) {

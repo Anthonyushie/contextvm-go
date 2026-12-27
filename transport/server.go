@@ -12,6 +12,8 @@
 //     and then waits. It ends after the client's connection closed.
 //   - One goroutine (sendRefusals) sends the errors that the dispatcher answers by itself. It ends
 //     when Run's context ends.
+//   - On an announced server, one goroutine (announce) publishes the announcements. It then waits
+//     until Run's context ends, deletes them, and ends.
 //
 // The MCP SDK starts goroutines of its own for each session. They call Read and Write on the
 // connection, and end when it closes.
@@ -52,17 +54,25 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Anthonyushie/contextvm-go/core"
+	"github.com/Anthonyushie/contextvm-go/discovery"
 	"github.com/Anthonyushie/contextvm-go/relay"
 	"github.com/Anthonyushie/contextvm-go/signer"
 )
 
-// refusalBuffer is how many refusals can wait to be sent. More are dropped.
-const refusalBuffer = 64
+const (
+	// refusalBuffer is how many refusals can wait to be sent. More are dropped.
+	refusalBuffer = 64
+
+	// deleteTimeout limits how long a stopping server waits for its relays to delete the
+	// announcements. It is shorter than core.ShutdownTimeout, so that Run does not take a
+	// relay that does not answer for a session that is still busy.
+	deleteTimeout = core.ShutdownTimeout - time.Second
+)
 
 var errBufferFull = errors.New("too many messages are waiting")
 
 // ServerInfo describes a server to its clients. Empty fields are not sent.
-type ServerInfo struct{ Name, About, Website, Picture string }
+type ServerInfo = core.ServerInfo
 
 // ServerOptions configures a Server. Signer, Pool, Relays, and either MCPServer
 // or OnSession are required.
@@ -70,7 +80,7 @@ type ServerOptions struct {
 	Signer    nostr.Keyer
 	Pool      relay.Pool
 	Relays    []string
-	MCPServer *mcp.Server // used when OnSession is nil
+	MCPServer *mcp.Server // serves the clients when OnSession is nil, and is what Announced announces
 
 	// OnSession is an optional hook (the gateway uses it). It is called once per new client, in its own
 	// goroutine, with a Transport whose Connect returns that client's connection. An error closes the
@@ -85,7 +95,11 @@ type ServerOptions struct {
 	Encryption core.EncryptionMode // which messages we accept; default core.EncryptionOptional
 	GiftWrap   core.GiftWrapMode   // default core.GiftWrapOptional
 	Allowed    []nostr.PubKey      // empty means everyone
-	Announced  bool                // public server: answers clients that are not allowed with an error
+
+	// Announced makes this a public server. Run publishes what MCPServer offers (CEP-6), and deletes
+	// that again before it returns, so Signer and Pool have to work until then. Clients that are not
+	// allowed get an error instead of no answer.
+	Announced bool
 
 	MaxSessions int           // when full, the session unused for longest closes; default core.MaxSessions
 	IdleTimeout time.Duration // closes a session without messages and open requests; default core.IdleTimeout
@@ -144,13 +158,11 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	for _, client := range opts.Allowed {
 		allowed[client] = true
 	}
-	commonTags := core.ServerInfoTags(opts.Info.Name, opts.Info.About, opts.Info.Website, opts.Info.Picture)
-	commonTags = append(commonTags, core.CapabilityTags(opts.Encryption, opts.GiftWrap)...)
 
 	return &Server{
 		opts:       opts,
 		allowed:    allowed,
-		commonTags: commonTags,
+		commonTags: core.CommonTags(opts.Info, opts.Encryption, opts.GiftWrap),
 		seen:       newMessageLog(core.DedupSize, core.DedupMaxSize),
 		refusals:   make(chan refusal, refusalBuffer),
 		conns:      make(map[*serverConn]bool),
@@ -161,7 +173,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 // Run serves clients until ctx ends. Then it closes every session, waits until
 // their tool calls returned, and returns nil. If that takes longer than
 // core.ShutdownTimeout, it returns an error and leaves those tool calls running.
-// Run can only be called once.
+// Meanwhile, an announced server deletes its announcements. Run can only be called once.
 func (s *Server) Run(ctx context.Context) error {
 	if s.started.Swap(true) {
 		return errors.New("running server: Run can only be called once")
@@ -203,7 +215,40 @@ func (s *Server) serve(ctx context.Context) error {
 		return fmt.Errorf("running server: %w", err)
 	}
 	s.running.Go(func() { s.sendRefusals(ctx) })
+	if s.opts.Announced {
+		s.running.Go(func() { s.announce(ctx) })
+	}
 	return s.dispatch(ctx, events)
+}
+
+// announce publishes what the server offers. When ctx ends, it deletes that again.
+func (s *Server) announce(ctx context.Context) {
+	log := s.opts.Logger
+	if s.opts.MCPServer == nil {
+		log.Warn("the server is not announced, because MCPServer is missing")
+		return
+	}
+	announcer := &discovery.Announcer{
+		Signer:     s.opts.Signer,
+		Pool:       s.opts.Pool,
+		Relays:     s.opts.Relays,
+		Server:     s.opts.MCPServer,
+		Info:       s.opts.Info,
+		Encryption: s.opts.Encryption,
+		GiftWrap:   s.opts.GiftWrap,
+	}
+	if err := announcer.Publish(ctx); err == nil {
+		log.Info("server is announced")
+	} else if ctx.Err() == nil {
+		log.Error("could not announce the server", "error", err)
+	}
+
+	<-ctx.Done()
+	deleting, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
+	defer cancel()
+	if err := announcer.Delete(deleting, "Service offline"); err != nil {
+		log.Warn("could not delete the announcements", "error", err)
+	}
 }
 
 // subscribe asks the relays for every event addressed to us from now on.

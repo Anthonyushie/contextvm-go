@@ -48,6 +48,35 @@ func TestHasFlagTag(t *testing.T) {
 	}
 }
 
+func TestCommonTags(t *testing.T) {
+	info := ServerInfo{Name: "My server", About: "Does things", Website: "https://example.com", Picture: "https://example.com/p.png"}
+	tests := []struct {
+		name     string
+		info     ServerInfo
+		mode     EncryptionMode
+		wrapMode GiftWrapMode
+		want     [][]string
+	}{
+		{name: "defaults", want: [][]string{{"support_encryption"}, {"support_encryption_ephemeral"}}},
+		{
+			name: "all set", info: info, wrapMode: GiftWrapPersistent,
+			want: [][]string{
+				{"name", "My server"}, {"about", "Does things"}, {"website", "https://example.com"}, {"picture", "https://example.com/p.png"},
+				{"support_encryption"},
+			},
+		},
+		{name: "no encryption", info: ServerInfo{Name: "My server"}, mode: EncryptionDisabled, want: [][]string{{"name", "My server"}}},
+		{name: "nothing", mode: EncryptionDisabled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := CommonTags(tt.info, tt.mode, tt.wrapMode); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("CommonTags() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestServerInfoTags(t *testing.T) {
 	tests := []struct {
 		test                          string

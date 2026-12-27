@@ -42,12 +42,18 @@ const (
 const (
 	MethodInitialize  = "initialize"
 	MethodInitialized = "notifications/initialized"
+	MethodDiscover    = "server/discover"
 	MethodCancelled   = "notifications/cancelled"
+	MethodProgress    = "notifications/progress"
 )
 
 // StatelessProtocolVersion is the MCP version of a session that skips the
 // initialize handshake. It is also the newest one the TypeScript SDK speaks.
 const StatelessProtocolVersion = "2025-11-25"
+
+// PerRequestProtocolVersion is the first MCP version without an initialize
+// handshake: every request names its protocol version itself, in _meta.
+const PerRequestProtocolVersion = "2026-07-28"
 
 // JSON-RPC error codes.
 const (
@@ -61,6 +67,7 @@ const (
 	MaxSessions        = 1000             // client sessions a server keeps
 	IdleTimeout        = 15 * time.Minute // before a server closes an unused session
 	Timeout            = 30 * time.Second // network operations
+	ShutdownTimeout    = 5 * time.Second  // for a stopping server's sessions to end
 	DedupSize          = 40000            // event ids remembered to drop duplicates
 	OversizedThreshold = 48000            // message bytes before splitting (CEP-22)
 )

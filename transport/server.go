@@ -1,6 +1,7 @@
 // How the server works.
 //
-// Goroutines. Server.Run owns all of them and returns only after they ended:
+// Goroutines. Server.Run owns all of them. When it stops, it waits until they ended, but no longer
+// than core.ShutdownTimeout: Go cannot stop a tool call that ignores its context.
 //
 //   - The dispatcher is the goroutine that called Run. It alone reads events from the relays, and
 //     it alone opens, replaces, evicts and times out sessions. It never waits for a client or for a
@@ -15,14 +16,16 @@
 //
 // Session lifecycle:
 //
-//  1. Open. The first request from a public key creates a serverConn. If that request is not
-//     initialize, the MCP session starts out initialized (see needsState). Notifications and
-//     responses never open a session.
+//  1. Open. The first request from a public key creates a serverConn. If the client skipped the
+//     handshake that its MCP version requires, the MCP session starts out initialized (see
+//     needsState). Notifications and responses never open a session.
 //  2. Use. The dispatcher puts the client's messages in the connection's inbound channel, where Read
-//     finds them. Write publishes the answers, and adds the e tag that names the request's event.
+//     finds them. Write publishes the messages of the MCP side. Its responses, and the progress of a
+//     request, carry an e tag with the id of the request's event. The client answers our own requests
+//     the same way, so its e tag tells which connection and which request a response is for.
 //  3. Replace. The MCP SDK accepts initialize only once per session, so another initialize from the
-//     same public key opens a new session. The old one gets no more messages, and closes once it has
-//     answered the requests it already had.
+//     same public key opens a new session. The old one gets no more requests, and closes once it has
+//     answered those it already had.
 //  4. Close. A connection closes when the MCP side closes it, when it was idle for IdleTimeout, when
 //     a new client needs its place (MaxSessions) or when Run ends. That ends its MCP session. The
 //     client's next request opens a new session, as in step 1.
@@ -69,8 +72,9 @@ type ServerOptions struct {
 	// goroutine, with a Transport whose Connect returns that client's connection. An error closes the
 	// connection. ctx ends when the connection closes, and OnSession must then return.
 	//
-	// stateless means that the client skipped the initialize handshake, so the MCP session has to start
-	// out initialized. A client that sends initialize again gets a new session, and a new call.
+	// stateless means that the client skipped the handshake that its MCP version requires, so the MCP
+	// session has to start out initialized. It is false for a client of MCP 2026-07-28, which has no
+	// handshake. A client that sends initialize again gets a new session, and a new call.
 	OnSession func(ctx context.Context, client nostr.PubKey, t mcp.Transport, stateless bool) error
 
 	Info       ServerInfo
@@ -153,15 +157,42 @@ func NewServer(opts ServerOptions) (*Server, error) {
 }
 
 // Run serves clients until ctx ends. Then it closes every session, waits until
-// their tool calls returned, and returns nil. It can only be called once.
+// their tool calls returned, and returns nil. If that takes longer than
+// core.ShutdownTimeout, it returns an error and leaves those tool calls running.
+// Run can only be called once.
 func (s *Server) Run(ctx context.Context) error {
 	if s.started.Swap(true) {
 		return errors.New("running server: Run can only be called once")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	defer s.running.Wait()
-	defer cancel() // runs before Wait, and closes every connection
+	defer cancel()
 
+	err := s.serve(ctx)
+	cancel() // closes every connection
+	if !s.wait(core.ShutdownTimeout) {
+		return errors.Join(err, fmt.Errorf("running server: a session is still busy %v after it was closed", core.ShutdownTimeout))
+	}
+	return err
+}
+
+// wait waits until every goroutine that Run started has ended. It returns false
+// if that takes longer than limit.
+func (s *Server) wait(limit time.Duration) bool {
+	ended := make(chan struct{})
+	go func() { // ends with the last of those goroutines, which can be after limit
+		s.running.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
+// serve handles events until ctx or the subscription ends.
+func (s *Server) serve(ctx context.Context) error {
 	events, err := s.subscribe(ctx)
 	if ctx.Err() != nil {
 		return nil
@@ -241,6 +272,10 @@ func (s *Server) handleEvent(ctx context.Context, evt nostr.Event) {
 		return
 	}
 
+	if response, ok := msg.(*jsonrpc.Response); ok {
+		s.handleResponse(evt, response)
+		return
+	}
 	conn := s.connection(evt.PubKey)
 	if core.IsRequest(msg) && (conn == nil || core.Method(msg) == core.MethodInitialize) {
 		conn = s.openSession(ctx, evt.PubKey, needsState(msg))
@@ -253,6 +288,34 @@ func (s *Server) handleEvent(ctx context.Context, evt nostr.Event) {
 		log.Warn("dropped a message", "error", err)
 		s.refuse(evt, msg, "Server busy")
 	}
+}
+
+// handleResponse passes the client's response to the connection that sent the
+// request. That can be an old connection, which a new one has replaced.
+func (s *Server) handleResponse(evt nostr.Event, response *jsonrpc.Response) {
+	log := s.opts.Logger.With("event", evt.ID.Hex(), "client", evt.PubKey.Hex())
+	var answers string // the event id of our request
+	if tag := evt.Tags.Find(core.TagEvent); tag != nil {
+		answers = tag[1]
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for conn := range s.conns {
+		if conn.client != evt.PubKey {
+			continue
+		}
+		id, ok := conn.takePending(answers)
+		if !ok {
+			continue
+		}
+		response.ID = id // the e tag decides which request this answers, not the id in the message
+		if err := conn.deliver(evt.ID.Hex(), response); err != nil {
+			log.Warn("dropped a message", "error", err)
+		}
+		return
+	}
+	log.Warn("dropped a response that matches no pending request", "request", answers)
 }
 
 // connection returns the open connection of client, or nil.
@@ -276,6 +339,7 @@ func (s *Server) openSession(ctx context.Context, client nostr.PubKey, stateless
 		cancel:   cancel,
 		inbound:  make(chan jsonrpc.Message, inboundBuffer),
 		requests: make(map[jsonrpc.ID]clientRequest),
+		pending:  make(map[string]pendingRequest),
 		lastUsed: time.Now(),
 	}
 
@@ -396,34 +460,63 @@ func (s *Server) sendRefusals(ctx context.Context) {
 	}
 }
 
-// publish signs msg and sends it to client.
-func (s *Server) publish(ctx context.Context, client nostr.PubKey, msg jsonrpc.Message, tags ...[]string) error {
+// sign returns the event that carries msg to client.
+func (s *Server) sign(ctx context.Context, client nostr.PubKey, msg jsonrpc.Message, tags ...[]string) (nostr.Event, error) {
 	content, err := core.EncodeContent(msg)
 	if err != nil {
-		return err
+		return nostr.Event{}, err
 	}
-	evt, err := signer.Sign(ctx, s.opts.Signer, core.NewMessageTemplate(client.Hex(), content, tags...))
+	return signer.Sign(ctx, s.opts.Signer, core.NewMessageTemplate(client.Hex(), content, tags...))
+}
+
+// publish sends msg to client.
+func (s *Server) publish(ctx context.Context, client nostr.PubKey, msg jsonrpc.Message, tags ...[]string) error {
+	evt, err := s.sign(ctx, client, msg, tags...)
 	if err != nil {
 		return err
 	}
 	return s.opts.Pool.Publish(ctx, s.opts.Relays, evt)
 }
 
+// messageParams holds the parameters that the server itself looks at. Which of
+// them are set depends on the method.
+type messageParams struct {
+	Meta          map[string]any `json:"_meta"`
+	ProgressToken any            `json:"progressToken"`
+	RequestID     any            `json:"requestId"`
+}
+
+// readParams reads the parameters of a request or notification. Those that are
+// missing or invalid stay empty: judging the message is up to the MCP side.
+func readParams(msg jsonrpc.Message) messageParams {
+	var params messageParams
+	if request, ok := msg.(*jsonrpc.Request); ok {
+		_ = json.Unmarshal(request.Params, &params)
+	}
+	return params
+}
+
+// toID turns a JSON string or number into an id. MCP allows the same values for
+// request ids and progress tokens. For anything else, IsValid on the id is false.
+func toID(value any) jsonrpc.ID {
+	id, err := jsonrpc.MakeID(value)
+	if err != nil {
+		return jsonrpc.ID{}
+	}
+	return id
+}
+
 // needsState reports whether a session that begins with request must start out
-// initialized, because no handshake will follow. A request of MCP 2026-07-28 or
-// later does not need that: it names its protocol version itself, in _meta.
+// initialized, because the client skipped the handshake of MCP 2025-11-25 and
+// earlier. Later versions have none: their clients begin with server/discover or
+// name the version in _meta, and the MCP server handles both by itself.
 func needsState(request jsonrpc.Message) bool {
-	if core.Method(request) == core.MethodInitialize {
+	switch core.Method(request) {
+	case core.MethodInitialize, core.MethodDiscover:
 		return false
 	}
-	var params struct {
-		Meta map[string]any `json:"_meta"`
-	}
-	if err := json.Unmarshal(request.(*jsonrpc.Request).Params, &params); err != nil {
-		return true
-	}
-	_, ok := params.Meta[mcp.MetaKeyProtocolVersion]
-	return !ok
+	version, _ := readParams(request).Meta[mcp.MetaKeyProtocolVersion].(string)
+	return version < core.PerRequestProtocolVersion // versions are dates, and "" sorts first
 }
 
 // statelessState is what the handshake would have left behind.
@@ -431,7 +524,7 @@ func statelessState() *mcp.ServerSessionState {
 	return &mcp.ServerSessionState{
 		InitializeParams: &mcp.InitializeParams{
 			ProtocolVersion: core.StatelessProtocolVersion,
-			ClientInfo:      &mcp.Implementation{Name: "stateless client", Version: "unknown"},
+			ClientInfo:      &mcp.Implementation{Name: "contextvm-stateless-client", Version: "unknown"},
 			Capabilities:    &mcp.ClientCapabilities{},
 		},
 		InitializedParams:         &mcp.InitializedParams{},
@@ -462,7 +555,8 @@ type serverConn struct {
 	inbound chan jsonrpc.Message
 
 	mu             sync.Mutex
-	requests       map[jsonrpc.ID]clientRequest // without a response yet, by the id that the MCP side sees
+	requests       map[jsonrpc.ID]clientRequest // the client's requests, by the id that the MCP side sees
+	pending        map[string]pendingRequest    // our requests to the client, by event id
 	lastUsed       time.Time
 	commonTagsSent bool
 	retired        bool // closes once requests is empty
@@ -470,8 +564,9 @@ type serverConn struct {
 
 // clientRequest is a request from the client that has no response yet.
 type clientRequest struct {
-	eventID string
-	id      jsonrpc.ID // the client's own id
+	eventID       string
+	id            jsonrpc.ID // the client's own id
+	progressToken jsonrpc.ID // not valid if the client did not ask for progress
 }
 
 // Read implements mcp.Connection.
@@ -500,28 +595,78 @@ func (c *serverConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 
-	tags := c.unsentCommonTags()
-	if response, ok := msg.(*jsonrpc.Response); ok {
-		request, ok := c.request(response.ID)
-		if !ok {
-			return nil // the client cancelled the request, so it gets no response
-		}
-		defer c.finishRequest(response.ID)
-		answer := *response
-		answer.ID = request.id
-		msg = &answer
-		tags = append([][]string{{core.TagEvent, request.eventID}}, tags...)
-	}
-
-	err := c.server.publish(ctx, c.client, msg, tags...)
+	err := c.send(ctx, msg)
 	if err != nil && c.closed() {
 		return mcp.ErrConnectionClosed
 	}
 	if err != nil {
-		c.server.opts.Logger.Warn("could not send a message", "client", c.client.Hex(), "error", err)
 		return fmt.Errorf("%w: %w", errRejected, err)
 	}
-	c.messageSent()
+	return nil
+}
+
+func (c *serverConn) send(ctx context.Context, msg jsonrpc.Message) error {
+	var answers string // the event id of the client's request that msg belongs to
+	switch m := msg.(type) {
+	case *jsonrpc.Response:
+		request, ok := c.request(m.ID)
+		if !ok {
+			return errors.New("the response matches no open request, or the client cancelled it")
+		}
+		defer c.finishRequest(m.ID)
+		answers = request.eventID
+		response := *m
+		response.ID = request.id
+		msg = &response
+	case *jsonrpc.Request:
+		switch m.Method {
+		case core.MethodProgress:
+			answers = c.progressRequest(toID(readParams(m).ProgressToken))
+		case core.MethodCancelled:
+			c.forgetPending(toID(readParams(m).RequestID))
+		}
+	}
+
+	var tags [][]string
+	if answers != "" {
+		tags = append(tags, []string{core.TagEvent, answers})
+	}
+	commonTags := c.takeCommonTags()
+	tags = append(tags, commonTags...)
+
+	err := c.publish(ctx, msg, tags)
+	if err != nil {
+		if len(commonTags) > 0 {
+			c.returnCommonTags()
+		}
+		c.server.opts.Logger.Warn("could not send a message", "client", c.client.Hex(), "error", err)
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastUsed = time.Now()
+	return nil
+}
+
+func (c *serverConn) publish(ctx context.Context, msg jsonrpc.Message, tags [][]string) error {
+	if !core.IsRequest(msg) {
+		return c.server.publish(ctx, c.client, msg, tags...)
+	}
+	evt, err := c.server.sign(ctx, c.client, msg, tags...)
+	if err != nil {
+		return err
+	}
+
+	// The response can arrive before a relay confirms the request, and some relays
+	// never confirm. So expect the response from now on, and let it end Publish.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.addPending(evt.ID.Hex(), pendingRequest{id: core.RequestID(msg), stopPublish: cancel})
+	if err := c.server.opts.Pool.Publish(ctx, c.server.opts.Relays, evt); err != nil {
+		if _, unanswered := c.takePending(evt.ID.Hex()); unanswered {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -557,7 +702,11 @@ func (c *serverConn) deliver(eventID string, msg jsonrpc.Message) error {
 			request.ID = unique
 			msg = &request
 		}
-		c.requests[core.RequestID(msg)] = clientRequest{eventID: eventID, id: id}
+		c.requests[core.RequestID(msg)] = clientRequest{
+			eventID:       eventID,
+			id:            id,
+			progressToken: toID(readParams(msg).Meta["progressToken"]),
+		}
 	}
 
 	select {
@@ -569,24 +718,9 @@ func (c *serverConn) deliver(eventID string, msg jsonrpc.Message) error {
 		return errBufferFull
 	}
 	if core.Method(msg) == core.MethodCancelled {
-		delete(c.requests, cancelledID(msg))
+		delete(c.requests, toID(readParams(msg).RequestID)) // it gets no response
 	}
 	return nil
-}
-
-// cancelledID returns the id of the request that a notifications/cancelled names.
-func cancelledID(notification jsonrpc.Message) jsonrpc.ID {
-	var params struct {
-		RequestID any `json:"requestId"`
-	}
-	if err := json.Unmarshal(notification.(*jsonrpc.Request).Params, &params); err != nil {
-		return jsonrpc.ID{}
-	}
-	id, err := jsonrpc.MakeID(params.RequestID)
-	if err != nil {
-		return jsonrpc.ID{}
-	}
-	return id
 }
 
 func (c *serverConn) request(id jsonrpc.ID) (clientRequest, bool) {
@@ -616,21 +750,71 @@ func (c *serverConn) retire() {
 	}
 }
 
-// unsentCommonTags returns the common tags until a message has carried them.
-func (c *serverConn) unsentCommonTags() [][]string {
+// progressRequest returns the event id of the open request that has this progress
+// token. It returns "" when there is none, or more than one: programs that share
+// a key can use the same token at the same time.
+func (c *serverConn) progressRequest(token jsonrpc.ID) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var found string
+	for _, request := range c.requests {
+		if !token.IsValid() || request.progressToken != token {
+			continue
+		}
+		if found != "" {
+			return ""
+		}
+		found = request.eventID
+	}
+	return found
+}
+
+func (c *serverConn) addPending(eventID string, request pendingRequest) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pending[eventID] = request
+}
+
+// takePending removes one of our requests and returns its JSON-RPC id.
+func (c *serverConn) takePending(eventID string) (jsonrpc.ID, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	request, ok := c.pending[eventID]
+	if ok {
+		request.stopPublish()
+		delete(c.pending, eventID)
+	}
+	return request.id, ok
+}
+
+// forgetPending removes one of our requests that the MCP side cancelled.
+func (c *serverConn) forgetPending(id jsonrpc.ID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for eventID, request := range c.pending {
+		if request.id == id {
+			delete(c.pending, eventID)
+		}
+	}
+}
+
+// takeCommonTags returns the common tags once, for the first message.
+func (c *serverConn) takeCommonTags() [][]string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.commonTagsSent {
 		return nil
 	}
+	c.commonTagsSent = true
 	return c.server.commonTags
 }
 
-func (c *serverConn) messageSent() {
+// returnCommonTags leaves the common tags to the next message, because the one
+// that had them was not sent.
+func (c *serverConn) returnCommonTags() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.commonTagsSent = true
-	c.lastUsed = time.Now()
+	c.commonTagsSent = false
 }
 
 func (c *serverConn) busy() bool {

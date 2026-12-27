@@ -21,7 +21,7 @@ Each milestone section below gets a table with these columns.
 
 ## M1: client transport
 
-123 cases: 61 passing, 43 later, 19 skipped. File paths start in `src/`.
+123 cases: 64 passing, 40 later, 19 skipped. File paths start in `src/`.
 
 Exceptions:
 
@@ -33,8 +33,8 @@ Exceptions:
 
 | TypeScript file | Case | Status | Go test | Notes |
 | --- | --- | --- | --- | --- |
-| `transport/base-nostr-transport.test.ts` | NostrServerTransport accepts a hex string signer | later |  | M2: server transport |
-| `transport/base-nostr-transport.test.ts` | NostrServerTransport accepts a NostrSigner instance | later |  | M2: server transport |
+| `transport/base-nostr-transport.test.ts` | NostrServerTransport accepts a hex string signer | passing | `TestConformanceBaseTransport_ServerSigner` | `signer.New` reads the hex key |
+| `transport/base-nostr-transport.test.ts` | NostrServerTransport accepts a NostrSigner instance | passing | `TestConformanceBaseTransport_ServerSigner` | Any `nostr.Keyer` |
 | `transport/base-nostr-transport.test.ts` | NostrClientTransport accepts a hex string signer | passing | `TestConformanceBaseTransport_Signer` | `signer.New` reads the hex key |
 | `transport/base-nostr-transport.test.ts` | NostrClientTransport accepts a NostrSigner instance | passing | `TestConformanceBaseTransport_Signer` | Any `nostr.Keyer` |
 | `transport/base-nostr-transport.test.ts` | hex string signer produces correct public key | passing | `TestConformanceBaseTransport_Signer` |  |
@@ -77,15 +77,15 @@ Exceptions:
 | `transport/nostr-transport-deduplication.test.ts` | client: drops duplicate plain inbound deliveries before dispatch | passing | `TestConformanceDeduplication_Client` |  |
 | `transport/nostr-transport-deduplication.test.ts` | client: does not let a bad-signature copy suppress the genuine plain event | passing | `TestConformanceDeduplication_BadSignatureCopy` | In `relay`: our `Pool` checks signatures |
 | `transport/nostr-transport-deduplication.test.ts` | client: processes a decrypted inner event only once even if delivered in multiple gift-wrap envelopes | later |  | M3: encryption |
-| `transport/nostr-transport-deduplication.test.ts` | server: decrypts only once for duplicate gift-wrap deliveries | later |  | M2 and M3: server, encryption |
-| `transport/nostr-transport-deduplication.test.ts` | server: decrypts ephemeral gift wrap kind as well | later |  | M2 and M3: server, encryption (CEP-19) |
-| `transport/nostr-transport-deduplication.test.ts` | server: retains earliest inner event across >20,000 events within 30-minute window even after outer LRU eviction | later |  | M2 and M3: server, encryption |
-| `transport/nostr-transport-deduplication.test.ts` | server & client: quiet-period wall-clock advance (>2 hours) does not expire retained events | passing | `TestConformanceDeduplication_Client` | Client half. Server half: M2 |
+| `transport/nostr-transport-deduplication.test.ts` | server: decrypts only once for duplicate gift-wrap deliveries | later |  | M3: encryption |
+| `transport/nostr-transport-deduplication.test.ts` | server: decrypts ephemeral gift wrap kind as well | later |  | M3: encryption (CEP-19) |
+| `transport/nostr-transport-deduplication.test.ts` | server: retains earliest inner event across >20,000 events within 30-minute window even after outer LRU eviction | later |  | M3: encryption |
+| `transport/nostr-transport-deduplication.test.ts` | server & client: quiet-period wall-clock advance (>2 hours) does not expire retained events | passing | `TestConformanceDeduplication_Client`, `TestConformanceDeduplication_Server` |  |
 | `transport/nostr-transport-deduplication.test.ts` | server: watermark advance evicts entries older than RESUBSCRIBE_SINCE_GUARD_SECONDS | skip |  | Checks the private cache, which we limit by count: exception 2 |
-| `transport/nostr-transport-deduplication.test.ts` | server: NIP-59 randomized outer timestamps do not control inner event retention | later |  | M2 and M3: server, encryption |
-| `transport/nostr-transport-deduplication.test.ts` | server & client: skewed-clock events (>30 minutes behind watermark) are still accepted | passing | `TestConformanceDeduplication_Client` | Client half. Server half: M2 |
-| `transport/nostr-transport-deduplication.test.ts` | server & client: invalid-signature events neither advance watermark nor enter dedup cache | passing | `TestConformanceRelayPool_ResumePoint`, `TestConformanceDeduplication_BadSignatureCopy` | Plaintext client half, in `relay`. Rest: M2 and M3 |
-| `transport/nostr-transport-deduplication.test.ts` | server: a valid future-dated event keeps earlier IDs remembered and replays suppressed | later |  | M2: server |
+| `transport/nostr-transport-deduplication.test.ts` | server: NIP-59 randomized outer timestamps do not control inner event retention | later |  | M3: encryption |
+| `transport/nostr-transport-deduplication.test.ts` | server & client: skewed-clock events (>30 minutes behind watermark) are still accepted | passing | `TestConformanceDeduplication_Client`, `TestConformanceDeduplication_Server` |  |
+| `transport/nostr-transport-deduplication.test.ts` | server & client: invalid-signature events neither advance watermark nor enter dedup cache | passing | `TestConformanceRelayPool_ResumePoint`, `TestConformanceDeduplication_BadSignatureCopy`, `TestConformanceDeduplication_Server` | Plaintext; the client half is in `relay`. Gift wraps: M3 |
+| `transport/nostr-transport-deduplication.test.ts` | server: a valid future-dated event keeps earlier IDs remembered and replays suppressed | passing | `TestConformanceDeduplication_Server` |  |
 | `transport/nostr-client/correlation-store.test.ts` | stores request with eventId | passing | `TestConformanceCorrelation_Response` |  |
 | `transport/nostr-client/correlation-store.test.ts` | stores initialize request flag | passing | `TestConformanceCorrelation_Response` |  |
 | `transport/nostr-client/correlation-store.test.ts` | restores original request id | passing | `TestConformanceCorrelation_Response` |  |
@@ -158,6 +158,126 @@ Exceptions:
 | `relay/applesauce-relay-pool.publish-abort.test.ts` | an attempt does not retry inside applesauce (the pool owns the retry loop) | skip |  | An option of the applesauce library |
 
 ## M2: server
+
+109 cases: 36 passing, 34 later, 39 skipped. File paths start in `src/`. The server cases of `transport/base-nostr-transport.test.ts` and `transport/nostr-transport-deduplication.test.ts` are in the M1 table.
+
+Exceptions:
+
+1. TypeScript keeps at most 10,000 open requests of all clients together, and forgets the oldest without an answer. We have no such limit: a request is open until it is answered or cancelled, or until its session closes.
+2. TypeScript drops progress when its token belongs to no open request. We send it with only the `p` tag, because each client has its own session and we know who it is for.
+3. We do not offer the options `isPubkeyAllowed`, `excludedCapabilities`, `isCapabilityExcluded`, `injectClientPubkey`, `injectRequestEventId` and `inboundMiddleware`. `ServerOptions.Allowed` is a fixed list, and it covers every message.
+
+| TypeScript file | Case | Status | Go test | Notes |
+| --- | --- | --- | --- | --- |
+| `transport/nostr-server-transport.test.ts` | should publish a server announcement event when isPublicServer is true | later |  | M4, CEP-6: announcements |
+| `transport/nostr-server-transport.test.ts` | should include server PMI and cap tags in announcement and tools list events when payments are configured | later |  | M4 and M6: announcements, CEP-8 |
+| `transport/nostr-server-transport.test.ts` | should publish relay list metadata by default for public servers | later |  | M4, CEP-17: relay list |
+| `transport/nostr-server-transport.test.ts` | should publish relay list metadata by default for private servers | later |  | M4, CEP-17: relay list |
+| `transport/nostr-server-transport.test.ts` | should publish profile metadata when configured even if server is not announced | later |  | M4, CEP-23: profile |
+| `transport/nostr-server-transport.test.ts` | should not publish relay list metadata when publishRelayList is false | later |  | M4, CEP-17: relay list |
+| `transport/nostr-server-transport.test.ts` | should publish discoverability metadata to bootstrap relays without advertising them in kind 10002 | later |  | M4, CEP-6 and CEP-17 |
+| `transport/nostr-server-transport.test.ts` | should allow connection for allowed public keys | passing | `TestConformanceServer_Allowed` |  |
+| `transport/nostr-server-transport.test.ts` | should allow connection for disallowed public keys | skip |  | `excludedCapabilities` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.test.ts` | should return -32602 if client requests explicit_gating but server does not support it | later |  | M6, CEP-8: payment interaction |
+| `transport/nostr-server-transport.test.ts` | should allow call excluded capabilities for disallowed public keys | skip |  | `excludedCapabilities` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.test.ts` | should include all server metadata tags in announcement events | later |  | M4, CEP-6: announcements |
+| `transport/nostr-server-transport.test.ts` | should include only name tag when serverInfo is minimal and encryption disabled | later |  | M4, CEP-6: announcements |
+| `transport/nostr-server-transport.test.ts` | should store server initialize event after receiving it | later |  | CEP-35: reading the server's common tags |
+| `transport/nostr-server-transport.test.ts` | should inject client public key into _meta field when injectClientPubkey is enabled | skip |  | `injectClientPubkey` is an option we do not offer: a tool reads the client's key from `req.Session.ID()` |
+| `transport/nostr-server-transport.test.ts` | should preserve existing _meta when injecting client public key | skip |  | `injectClientPubkey` is an option we do not offer: a tool reads the client's key from `req.Session.ID()` |
+| `transport/nostr-server-transport.test.ts` | should handle messages without params | skip |  | `injectClientPubkey` is an option we do not offer: a tool reads the client's key from `req.Session.ID()` |
+| `transport/nostr-server-transport.test.ts` | should inject request event id into _meta field | skip |  | `injectRequestEventId` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.test.ts` | should preserve existing _meta when injecting request event id | skip |  | `injectRequestEventId` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.test.ts` | should expose inbound request event by requestEventId during inbound processing and clean it up after response when injection is enabled | skip |  | `injectRequestEventId` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.test.ts` | should expose inbound request event to tool handler via _meta.requestEventId when injectRequestEventId is enabled | skip |  | `injectRequestEventId` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.test.ts` | should not inject request event id when request event injection is disabled | passing | `TestConformanceServer_NothingInjected` |  |
+| `transport/nostr-server-transport.test.ts` | should clean up dropped inbound request routes immediately when middleware does not forward | skip |  | `inboundMiddleware` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.test.ts` | should include common tags in initialize response | passing | `TestConformanceServer_CommonTags` | Without `support_encryption`: M3.C |
+| `transport/nostr-server-transport.test.ts` | should include support_encryption_ephemeral tag in initialize response when giftWrapMode is EPHEMERAL | later |  | M3.C: encryption (CEP-19) |
+| `transport/nostr-server-transport.test.ts` | should delete announcements per-kind without cross-kind accumulation | later |  | M4, CEP-6: deleting announcements |
+| `transport/nostr-server-transport.test.ts` | should send correlated notifications (with e tag) via sendNotification() | passing | `TestConformanceServer_CorrelatedNotification` | With progress. Payment notifications: M6 |
+| `transport/nostr-server-transport.test.ts` | removes the client session after an open-stream probe timeout abort | later |  | CEP-41: open streams |
+| `transport/nostr-server-transport.test.ts` | flushes pending open-stream responses after probe-timeout session eviction | later |  | CEP-41: open streams |
+| `transport/nostr-server-transport.test.ts` | flushes pending open-stream responses after abort frame publication completes | later |  | CEP-41: open streams |
+| `transport/nostr-server-transport.test.ts` | withCommonToolSchemas injects schema hashes into direct and announced tools/list payloads | later |  | CEP-15: common tool schemas |
+| `transport/nostr-server-transport.test.ts` | withCommonToolSchemas includes configured CEP-15 category tags on announced tools/list events | later |  | CEP-15: common tool schemas |
+| `transport/nostr-server-transport.auth.test.ts` | should reject method calls from disallowed public keys | passing | `TestConformanceServer_Allowed` |  |
+| `transport/nostr-server-transport.auth.test.ts` | should receive error from public server if unauthorized | passing | `TestConformanceServer_Allowed` |  |
+| `transport/nostr-server-transport.auth.test.ts` | should create session for authorized client on first message | passing | `TestConformanceServer_Allowed` |  |
+| `transport/nostr-server-transport.auth.test.ts` | should require both static and dynamic pubkey authorization when both are configured | skip |  | `isPubkeyAllowed` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.auth.test.ts` | should allow a client when dynamic pubkey authorization approves it without a static allowlist | skip |  | `isPubkeyAllowed` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.auth.test.ts` | should allow capability exclusion when dynamic exclusion callback matches | skip |  | `isCapabilityExcluded` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.dedup-response.test.ts` | publishes at most once when send() is called concurrently with the same response id | passing | `TestConformanceResponses_SentOnce` |  |
+| `transport/nostr-server-transport.dedup-response.test.ts` | re-registers the route when response publish fails so a retry can succeed | passing | `TestConformanceResponses_RetryAfterFailure` |  |
+| `transport/nostr-server-transport.dedup-response.test.ts` | processes a decrypted inner request only once even if delivered in multiple gift-wrap envelopes | later |  | M3.C: encryption |
+| `transport/nostr-server-transport.dedup-response.test.ts` | processes an unencrypted request only once when several relays deliver it | passing | `TestConformanceDeduplication_Server` |  |
+| `transport/nostr-server-transport.dedup-response.test.ts` | does not let a bad-signature copy suppress the genuine unencrypted request | passing | `TestConformanceDeduplication_Server` |  |
+| `transport/nostr-server-transport.dedup-response.test.ts` | still processes distinct unencrypted requests with identical payloads | passing | `TestConformanceDeduplication_Server` |  |
+| `transport/nostr-server-transport.dedup-response.test.ts` | accepts ephemeral gift wrap envelopes (21059) when encryption is required | later |  | M3.C: encryption (CEP-19) |
+| `transport/nostr-server-transport.dedup-response.test.ts` | sends common discovery tags only on the first oversized response frame | later |  | CEP-22: oversized payloads |
+| `transport/nostr-server-transport.dedup-response.test.ts` | proactively switches to oversized transfer based on final published event size | later |  | CEP-22: oversized payloads |
+| `transport/nostr-transport-reconnection.test.ts` | should handle relay restart and continue processing requests | passing | `TestConformanceReconnection_RelayOutage` | In `relay`, which has the fake relay |
+| `transport/nostr-transport-reconnection.test.ts` | should handle multiple relay restarts | passing | `TestConformanceReconnection_RelayOutage` | In `relay`, which has the fake relay |
+| `transport/nostr-transport-reconnection.test.ts` | should handle relay being offline for extended period (10 seconds) | passing | `TestConformanceReconnection_RelayOutage` | In `relay`, which has the fake relay |
+| `transport/nostr-transport-reconnection.test.ts` | should handle one relay dropping in multi-relay setup | passing | `TestConformanceReconnection_RelayOutage` | In `relay`, which has the fake relay |
+| `transport/nostr-server/session-store.test.ts` | should create and retrieve sessions | passing | `TestConformanceSessions_Lifecycle` |  |
+| `transport/nostr-server/session-store.test.ts` | should mark sessions as initialized | passing | `TestConformanceSessions_Lifecycle` |  |
+| `transport/nostr-server/session-store.test.ts` | should remove sessions | passing | `TestConformanceSessions_Lifecycle` | When it was idle for too long |
+| `transport/nostr-server/session-store.test.ts` | should clear all sessions | passing | `TestConformanceServerCorrelation_ClosedSession` | When the server stops |
+| `transport/nostr-server/session-store.test.ts` | should iterate over all sessions | passing | `TestConformanceSessions_NotifiesEveryClient` | What TypeScript uses it for |
+| `transport/nostr-server/correlation-store.test.ts` | registers a route with all fields | passing | `TestConformanceServerCorrelation_Routes` |  |
+| `transport/nostr-server/correlation-store.test.ts` | registers a route without progress token | passing | `TestConformanceServerCorrelation_Routes` |  |
+| `transport/nostr-server/correlation-store.test.ts` | registers a route with numeric request id | skip |  | Rewriting ids: each client has its own MCP session, so its ids stay as they are |
+| `transport/nostr-server/correlation-store.test.ts` | updates client index when registering routes | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | registers progress token mapping | passing | `TestConformanceServerCorrelation_Routes` |  |
+| `transport/nostr-server/correlation-store.test.ts` | scopes identical progress tokens by client pubkey | passing | `TestConformanceServerCorrelation_Routes` |  |
+| `transport/nostr-server/correlation-store.test.ts` | registers the inbound request event when provided | skip |  | Keeps the request event for `injectRequestEventId`, an option we do not offer: exception 3 |
+| `transport/nostr-server/correlation-store.test.ts` | getEventRoute: returns undefined for unknown event id | passing | `TestConformanceServerCorrelation_AnswersOnce` |  |
+| `transport/nostr-server/correlation-store.test.ts` | updates LRU order on access | skip |  | A limit on open requests that we do not have: exception 1 |
+| `transport/nostr-server/correlation-store.test.ts` | returns and removes the route atomically | passing | `TestConformanceServerCorrelation_AnswersOnce` |  |
+| `transport/nostr-server/correlation-store.test.ts` | returns undefined for unknown token | passing | `TestConformanceServerCorrelation_AnswersOnce` | We send it without an e tag: exception 2 |
+| `transport/nostr-server/correlation-store.test.ts` | returns correct event id for token | passing | `TestConformanceServerCorrelation_Routes` |  |
+| `transport/nostr-server/correlation-store.test.ts` | getRequestEvent: returns undefined for unknown event id | skip |  | Keeps the request event for `injectRequestEventId`, an option we do not offer: exception 3 |
+| `transport/nostr-server/correlation-store.test.ts` | returns the stored request event for a known event id | skip |  | Keeps the request event for `injectRequestEventId`, an option we do not offer: exception 3 |
+| `transport/nostr-server/correlation-store.test.ts` | returns undefined after the route is removed | skip |  | Keeps the request event for `injectRequestEventId`, an option we do not offer: exception 3 |
+| `transport/nostr-server/correlation-store.test.ts` | removes all routes for a client | passing | `TestConformanceServerCorrelation_ClosedSession` | When the session is evicted |
+| `transport/nostr-server/correlation-store.test.ts` | returns 0 for unknown client | skip |  | Return value of a private method |
+| `transport/nostr-server/correlation-store.test.ts` | cleans up progress tokens for all removed routes | passing | `TestConformanceServerCorrelation_ClosedSession` | When the session is evicted |
+| `transport/nostr-server/correlation-store.test.ts` | removes client from index after cleanup | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns true for existing route | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns false for unknown route | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns true for existing token | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns false for unknown token | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns true when client has routes | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns false when client has no routes | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns false after all client routes removed | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | eventRouteCount: returns 0 for empty store | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns correct count after registrations | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns correct count after removals | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | progressTokenCount: returns 0 for empty store | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns correct count after registrations with tokens | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | returns correct count after route removals | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | evicts oldest route when capacity reached | skip |  | A limit on open requests that we do not have: exception 1 |
+| `transport/nostr-server/correlation-store.test.ts` | cleans up progress tokens on eviction | skip |  | A limit on open requests that we do not have: exception 1 |
+| `transport/nostr-server/correlation-store.test.ts` | cleans up client index on eviction | skip |  | A limit on open requests that we do not have: exception 1 |
+| `transport/nostr-server/correlation-store.test.ts` | removes all routes | passing | `TestConformanceServerCorrelation_ClosedSession` | When the server stops |
+| `transport/nostr-server/correlation-store.test.ts` | removes all progress tokens | passing | `TestConformanceServerCorrelation_ClosedSession` | When the server stops |
+| `transport/nostr-server/correlation-store.test.ts` | cleans up client index | skip |  | Reads the private store; `TestConformanceServerCorrelation_Routes` and `_ClosedSession` cover what it decides |
+| `transport/nostr-server/correlation-store.test.ts` | handles multiple clients with multiple routes | passing | `TestConformanceServerCorrelation_Routes` |  |
+| `transport/nostr-server/correlation-store.test.ts` | handles route replacement with same progress token | passing | `TestConformanceServerCorrelation_RepeatedToken` |  |
+| `transport/nostr-server/correlation-store.test.ts` | maintains consistency through mixed operations | passing | `TestConformanceServerCorrelation_Routes` |  |
+| `transport/nostr-server/correlation-store.test.ts` | captures and consumes a snapshot with a copy of route and session | later |  | M6, CEP-8: responses to paid requests |
+| `transport/nostr-server/correlation-store.test.ts` | is a no-op when no route exists at capture time | later |  | M6, CEP-8: responses to paid requests |
+| `transport/nostr-server/correlation-store.test.ts` | returns undefined for an expired snapshot | later |  | M6, CEP-8: responses to paid requests |
+| `transport/nostr-server/correlation-store.test.ts` | snapshot survives removeRoutesForClient (session eviction path) | later |  | M6, CEP-8: responses to paid requests |
+| `transport/nostr-server/correlation-store.test.ts` | snapshot survives popEventRoute from cleanup paths; the router drops it via dropRouteSnapshot | later |  | M6, CEP-8: responses to paid requests |
+| `transport/capability-negotiator.test.ts` | should not consume payment_interaction tag during measurement calls | later |  | M6, CEP-8: payment interaction |
+| `transport/capability-negotiator.test.ts` | getRequestedPaymentInteraction reflects the negotiated mode | later |  | M6, CEP-8: payment interaction |
+| `transport/capability-negotiator.test.ts` | emits payment_interaction=transparent so a downgrade intent is distinguishable from no preference | later |  | M6, CEP-8: payment interaction |
+| `transport/capability-negotiator.test.ts` | setPaymentInteraction to a different mode re-emits the tag (mid-session upsert) | later |  | M6, CEP-8: payment interaction |
+| `transport/capability-negotiator.test.ts` | returns undefined for unencrypted replies regardless of policy | later |  | M3.C: encryption (CEP-19) |
+| `transport/capability-negotiator.test.ts` | pins the wrap kind under EPHEMERAL and PERSISTENT policies | later |  | M3.C: encryption (CEP-19) |
+| `transport/capability-negotiator.test.ts` | mirrors the request wrap kind under OPTIONAL policy | later |  | M3.C: encryption (CEP-19) |
 
 ## M3: encryption
 

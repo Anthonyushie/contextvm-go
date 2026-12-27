@@ -469,18 +469,19 @@ func TestServerWriteTags(t *testing.T) {
 			{name: "progress with a string token", content: progress(`"text"`), answers: 0},
 			{name: "progress with a number token", content: progress(`7`), answers: 1},
 			{name: "progress with the number as a string", content: progress(`"7"`), answers: none},
-			{name: "progress with a token of two requests", content: progress(`"same"`), answers: none},
+			{name: "progress with a token of two requests", content: progress(`"same"`), answers: 3},
 			{name: "progress with an unknown token", content: progress(`"other"`), answers: none},
 			{name: "progress with a null token", content: progress(`null`), answers: none},
 			{name: "progress with an invalid token", content: progress(`{"an":"object"}`), answers: none},
 			{name: "another notification", content: `{"jsonrpc":"2.0","method":"notifications/message","params":{"progressToken":7}}`, answers: none},
 			{name: "request", content: `{"jsonrpc":"2.0","id":1,"method":"ping"}`, answers: none},
 			{name: "response", content: `{"jsonrpc":"2.0","id":0,"result":{}}`, answers: 0},
-			{name: "error response", content: `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"failed"}}`, answers: 2},
+			{name: "error response", content: `{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"failed"}}`, answers: 4},
 			{name: "second response", content: `{"jsonrpc":"2.0","id":0,"result":{}}`, wantErr: true},
 			{name: "response to nothing", content: `{"jsonrpc":"2.0","id":"nothing","result":{}}`, wantErr: true},
 			{name: "progress after the response", content: progress(`"text"`), answers: none},
-			{name: "progress with a token of one request left", content: progress(`"same"`), answers: 3},
+			{name: "response to the newer request with the token", content: `{"jsonrpc":"2.0","id":3,"result":{}}`, answers: 3},
+			{name: "progress of the older request with the token", content: progress(`"same"`), answers: 2},
 		}
 		for _, step := range steps {
 			err := conn.Write(t.Context(), decode(t, step.content))
@@ -1384,7 +1385,7 @@ func TestServerFullBuffer(t *testing.T) {
 		write(t, conn, `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
 		slow.send(t, serverKey, response, eTag(slow.receiveOne(t)))
 		synctest.Wait()
-		if _, ok := conn.request(core.RequestID(decode(t, response))); !ok {
+		if conn.startAnswer(core.RequestID(decode(t, response))) == nil {
 			t.Error("a dropped response made the server forget a request with the same id")
 		}
 		other.send(t, serverKey, toolCall(1, "echo", `{"message":"hi"}`))
@@ -1487,9 +1488,12 @@ func TestServerFailedPublish(t *testing.T) {
 		if !strings.Contains(logs.String(), "could not send a message") {
 			t.Errorf("the lost reply was not logged: %s", logs.String())
 		}
-		client.send(t, serverKey, toolCall(2, "echo", `{"message":"hi"}`))
+		if conn.busy() {
+			t.Error("the lost reply keeps the session open")
+		}
+		client.send(t, serverKey, toolCall(1, "echo", `{"message":"hi"}`)) // the client tries again with the same id
 		reply := client.receiveOne(t)
-		if reply.Content != toolResult(2, "hi") {
+		if reply.Content != toolResult(1, "hi") {
 			t.Errorf("received %q", reply.Content)
 		}
 		if core.FirstTagValue(asStrings(reply.Tags), "name") != "My server" {
@@ -1497,6 +1501,77 @@ func TestServerFailedPublish(t *testing.T) {
 		}
 		if server.connection(client.pubKey) != conn {
 			t.Error("the failed reply ended the session")
+		}
+	})
+}
+
+// A session that was replaced closes after it tried to send its last response, also
+// when that failed.
+func TestServerFailedPublishAfterReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relays := memrelay.New()
+		client := newPeer(t, relays)
+		pool := &flakyPool{Pool: relays}
+		server, serverKey, conns := openConn(t, pool)
+		client.send(t, serverKey, toolCall(1, "echo", `{}`))
+		old := <-conns
+		client.send(t, serverKey, initialize)
+		<-conns
+		pool.down = true
+		if err := old.Write(t.Context(), decode(t, `{"jsonrpc":"2.0","id":1,"result":{}}`)); !errors.Is(err, mcp.ErrConnectionClosed) {
+			t.Errorf("Write error = %v, want ErrConnectionClosed", err)
+		}
+		synctest.Wait()
+		if open := server.openSessions(); open != 1 {
+			t.Errorf("%d sessions are open, want only the new one", open)
+		}
+	})
+}
+
+// A client that got no reply tries again with the same id. The MCP side must see that
+// id: a cancellation names it.
+func TestServerSameIDAfterFailedPublish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relays := memrelay.New()
+		client := newPeer(t, relays)
+		pool := &flakyPool{Pool: relays, down: true}
+		_, serverKey, conns := openConn(t, pool)
+		first, second := toolCall(1, "echo", `{"message":"lost"}`), toolCall(1, "echo", `{"message":"hi"}`)
+		client.send(t, serverKey, first)
+		conn := <-conns
+		if err := conn.Write(t.Context(), decode(t, `{"jsonrpc":"2.0","id":1,"result":{}}`)); !errors.Is(err, errRejected) {
+			t.Errorf("Write error = %v, want errRejected", err)
+		}
+		client.send(t, serverKey, second)
+		if got, want := readAll(t, conn), []string{first, second}; !slices.Equal(got, want) {
+			t.Errorf("the MCP side received %q, want %q", got, want)
+		}
+	})
+}
+
+// The client cancels a request while its response is on the way, and uses the id again.
+func TestServerReusedRequestID(t *testing.T) {
+	const answer = `{"jsonrpc":"2.0","id":1,"result":{}}`
+	synctest.Test(t, func(t *testing.T) {
+		relays := memrelay.New()
+		client := newPeer(t, relays)
+		_, serverKey, conns := openConn(t, &slowPool{Pool: relays})
+		client.send(t, serverKey, toolCall(1, "echo", `{}`))
+		conn := <-conns
+		first := make(chan error, 1)
+		msg := decode(t, answer)
+		go func() { first <- conn.Write(t.Context(), msg) }()
+		synctest.Wait() // until the first response is on the way
+
+		client.send(t, serverKey, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`)
+		second := client.send(t, serverKey, toolCall(1, "whoami", `{}`))
+		if err := <-first; err != nil {
+			t.Errorf("first Write: %v", err)
+		}
+		client.receive(t)
+		write(t, conn, answer)
+		if reply := client.receiveOne(t); !reflect.DeepEqual(reply.Tags[1], nostr.Tag(eTag(second))) {
+			t.Errorf("the tags of the second response are %v, want the second request", reply.Tags)
 		}
 	})
 }

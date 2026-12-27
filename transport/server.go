@@ -25,7 +25,7 @@
 //     the same way, so its e tag tells which connection and which request a response is for.
 //  3. Replace. The MCP SDK accepts initialize only once per session, so another initialize from the
 //     same public key opens a new session. The old one gets no more requests, and closes once it has
-//     answered those it already had.
+//     tried to answer those it already had.
 //  4. Close. A connection closes when the MCP side closes it, when it was idle for IdleTimeout, when
 //     a new client needs its place (MaxSessions) or when Run ends. That ends its MCP session. The
 //     client's next request opens a new session, as in step 1.
@@ -338,7 +338,7 @@ func (s *Server) openSession(ctx context.Context, client nostr.PubKey, stateless
 		ctx:      connCtx,
 		cancel:   cancel,
 		inbound:  make(chan jsonrpc.Message, inboundBuffer),
-		requests: make(map[jsonrpc.ID]clientRequest),
+		requests: make(map[jsonrpc.ID]*clientRequest),
 		pending:  make(map[string]pendingRequest),
 		lastUsed: time.Now(),
 	}
@@ -555,18 +555,24 @@ type serverConn struct {
 	inbound chan jsonrpc.Message
 
 	mu             sync.Mutex
-	requests       map[jsonrpc.ID]clientRequest // the client's requests, by the id that the MCP side sees
-	pending        map[string]pendingRequest    // our requests to the client, by event id
+	requests       map[jsonrpc.ID]*clientRequest // the client's requests, by the id that the MCP side sees
+	requestCount   int                           // how many requests arrived so far
+	pending        map[string]pendingRequest     // our requests to the client, by event id
 	lastUsed       time.Time
 	commonTagsSent bool
-	retired        bool // closes once requests is empty
+	retired        bool // closes once no request is open
 }
 
-// clientRequest is a request from the client that has no response yet.
+// clientRequest is a request from the client that has no response yet. The fields
+// below number change, so hold the connection's mu to use them.
 type clientRequest struct {
 	eventID       string
 	id            jsonrpc.ID // the client's own id
 	progressToken jsonrpc.ID // not valid if the client did not ask for progress
+	number        int        // a newer request has a higher number
+
+	answering bool // its response is being sent
+	failed    bool // its response could not be sent; the MCP side may try again
 }
 
 // Read implements mcp.Connection.
@@ -605,15 +611,15 @@ func (c *serverConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	return nil
 }
 
-func (c *serverConn) send(ctx context.Context, msg jsonrpc.Message) error {
+func (c *serverConn) send(ctx context.Context, msg jsonrpc.Message) (err error) {
 	var answers string // the event id of the client's request that msg belongs to
 	switch m := msg.(type) {
 	case *jsonrpc.Response:
-		request, ok := c.request(m.ID)
-		if !ok {
+		request := c.startAnswer(m.ID)
+		if request == nil {
 			return errors.New("the response matches no open request, or the client cancelled it")
 		}
-		defer c.finishRequest(m.ID)
+		defer func() { c.finishAnswer(m.ID, request, err == nil) }()
 		answers = request.eventID
 		response := *m
 		response.ID = request.id
@@ -634,7 +640,7 @@ func (c *serverConn) send(ctx context.Context, msg jsonrpc.Message) error {
 	commonTags := c.takeCommonTags()
 	tags = append(tags, commonTags...)
 
-	err := c.publish(ctx, msg, tags)
+	err = c.publish(ctx, msg, tags)
 	if err != nil {
 		if len(commonTags) > 0 {
 			c.returnCommonTags()
@@ -693,7 +699,7 @@ func (c *serverConn) deliver(eventID string, msg jsonrpc.Message) error {
 	if core.IsRequest(msg) {
 		// Two programs that share a key can use the same id at the same time. The MCP SDK would
 		// reject the second request, so that one gets its event id instead.
-		if _, taken := c.requests[id]; taken {
+		if earlier := c.requests[id]; earlier != nil && !earlier.failed {
 			unique, err := jsonrpc.MakeID(eventID)
 			if err != nil {
 				return fmt.Errorf("replacing a request id: %w", err)
@@ -702,10 +708,12 @@ func (c *serverConn) deliver(eventID string, msg jsonrpc.Message) error {
 			request.ID = unique
 			msg = &request
 		}
-		c.requests[core.RequestID(msg)] = clientRequest{
+		c.requestCount++
+		c.requests[core.RequestID(msg)] = &clientRequest{
 			eventID:       eventID,
 			id:            id,
 			progressToken: toID(readParams(msg).Meta["progressToken"]),
+			number:        c.requestCount,
 		}
 	}
 
@@ -723,50 +731,76 @@ func (c *serverConn) deliver(eventID string, msg jsonrpc.Message) error {
 	return nil
 }
 
-func (c *serverConn) request(id jsonrpc.ID) (clientRequest, bool) {
+// startAnswer returns the request that a response is for. It returns nil when there
+// is none, or when another Write is answering it right now.
+func (c *serverConn) startAnswer(id jsonrpc.ID) *clientRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	request, ok := c.requests[id]
-	return request, ok
+	request := c.requests[id]
+	if request == nil || request.answering {
+		return nil
+	}
+	request.answering = true
+	request.failed = false
+	return request
 }
 
-// finishRequest forgets a request that got its response.
-func (c *serverConn) finishRequest(id jsonrpc.ID) {
+// finishAnswer forgets a request that got its response. If sending failed, the
+// request stays for another try, but no longer keeps the session open.
+func (c *serverConn) finishAnswer(id jsonrpc.ID, request *clientRequest, sent bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.requests, id)
-	if c.retired && len(c.requests) == 0 {
+	request.answering = false
+	request.failed = !sent
+	if sent && c.requests[id] == request { // else the client cancelled it, and may have used id again
+		delete(c.requests, id)
+	}
+	if c.retired && c.openRequests() == 0 {
 		c.cancel()
 	}
 }
 
-// retire closes the connection as soon as every request has its response.
+// openRequests counts the requests that still keep the session open. The caller
+// holds c.mu.
+func (c *serverConn) openRequests() int {
+	open := 0
+	for _, request := range c.requests {
+		if !request.failed {
+			open++
+		}
+	}
+	return open
+}
+
+// retire closes the connection as soon as no request is open.
 func (c *serverConn) retire() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.retired = true
-	if len(c.requests) == 0 {
+	if c.openRequests() == 0 {
 		c.cancel()
 	}
 }
 
-// progressRequest returns the event id of the open request that has this progress
-// token. It returns "" when there is none, or more than one: programs that share
-// a key can use the same token at the same time.
+// progressRequest returns the event id of the request that has this progress token,
+// or "" when there is none. If the client used the token more than once, it is the
+// newest request, as in the TypeScript SDK.
 func (c *serverConn) progressRequest(token jsonrpc.ID) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var found string
+	var newest *clientRequest
 	for _, request := range c.requests {
 		if !token.IsValid() || request.progressToken != token {
 			continue
 		}
-		if found != "" {
-			return ""
+		if newest == nil || request.number > newest.number {
+			newest = request
 		}
-		found = request.eventID
 	}
-	return found
+	if newest == nil {
+		return ""
+	}
+	return newest.eventID
 }
 
 func (c *serverConn) addPending(eventID string, request pendingRequest) {
@@ -820,7 +854,7 @@ func (c *serverConn) returnCommonTags() {
 func (c *serverConn) busy() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.requests) > 0
+	return c.openRequests() > 0
 }
 
 func (c *serverConn) idleSince() time.Time {

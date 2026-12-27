@@ -315,7 +315,8 @@ func TestConformanceRelayPool_ResumePoint(t *testing.T) {
 }
 
 // src/transport/nostr-transport-deduplication.test.ts: "client: does not let a bad-signature copy
-// suppress the genuine plain event"
+// suppress the genuine plain event" and "server & client: invalid-signature events neither advance
+// watermark nor enter dedup cache"
 //
 // Our Pool checks signatures, so this is a rule for the Pool and not for the transport.
 func TestConformanceDeduplication_BadSignatureCopy(t *testing.T) {

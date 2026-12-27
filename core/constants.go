@@ -69,5 +69,14 @@ const (
 	Timeout            = 30 * time.Second // network operations
 	ShutdownTimeout    = 5 * time.Second  // for a stopping server's sessions to end
 	DedupSize          = 40000            // event ids remembered to drop duplicates
+	DedupMaxSize       = 100000           // message ids remembered while they are newer than DedupWindow
 	OversizedThreshold = 48000            // message bytes before splitting (CEP-22)
+)
+
+// After a lost connection, a relay sends the events of the last ResumeWindow again.
+// DedupWindow says how long we recognize them. It is longer, because clocks differ and
+// a message is a little older than its gift wrap.
+const (
+	ResumeWindow = 30 * time.Minute
+	DedupWindow  = 35 * time.Minute
 )

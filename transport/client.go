@@ -120,7 +120,7 @@ func (t *ClientTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 		cancel:   cancel,
 		inbound:  make(chan jsonrpc.Message, inboundBuffer),
 		opener:   newOpener(t.opts.Signer, pubKey, t.opts.Encryption),
-		seen:     relay.NewDedup(core.DedupSize),
+		seen:     newMessageLog(core.DedupSize, core.DedupMaxSize),
 		pending:  make(map[string]pendingRequest),
 		requests: make(map[jsonrpc.ID]string),
 
@@ -137,7 +137,7 @@ type clientConn struct {
 	cancel  context.CancelFunc
 	inbound chan jsonrpc.Message
 	opener  *opener
-	seen    *relay.Dedup // messages from the server
+	seen    *messageLog // messages from the server
 
 	mu               sync.Mutex
 	pending          map[string]pendingRequest // our requests, by event id
@@ -271,7 +271,7 @@ func (c *clientConn) handleEvent(evt nostr.Event) {
 		log.Debug("ignored an event that is not from the server", "pubkey", evt.PubKey.Hex())
 		return
 	}
-	if !c.seen.Add(evt.ID) {
+	if !c.seen.add(evt.ID, evt.CreatedAt) {
 		log.Debug("ignored a duplicate event")
 		return
 	}

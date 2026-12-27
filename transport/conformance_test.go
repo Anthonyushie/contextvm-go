@@ -244,6 +244,9 @@ func TestConformanceDeduplication_Client(t *testing.T) {
 				if !slices.Equal(got, tt.want) {
 					t.Errorf("received %q, want %q", got, tt.want)
 				}
+				if newest := conn.(*clientConn).seen.newest; int64(newest) != start.Unix() {
+					t.Errorf("the newest message is from %d, want the time of the first message, %d", newest, start.Unix())
+				}
 			})
 		})
 	}

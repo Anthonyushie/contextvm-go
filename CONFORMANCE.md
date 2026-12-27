@@ -21,12 +21,12 @@ Each milestone section below gets a table with these columns.
 
 ## M1: client transport
 
-123 cases: 71 passing, 33 later, 19 skipped. File paths start in `src/`.
+133 cases: 80 passing, 33 later, 20 skipped. File paths start in `src/`.
 
 Exceptions:
 
 1. `ClientOptions.ServerPubKey` is a `nostr.PubKey`, so programs read npub, nprofile and hex themselves, as `examples/client` does. Its error does not repeat the input, because that can be a secret key.
-2. We remember the last 40,000 event ids. TypeScript forgets ids that are 30 minutes older than the newest event. So if more than 40,000 messages arrive in 30 minutes and the connection to a relay drops, the relay can send stored gift wraps (kind 1059) that we have forgotten, and we handle those messages twice.
+2. TypeScript forgets a message once it is 30 minutes older than the newest one. If someone sends that message again later, it is handled again. We always remember the last 40,000 messages, and forget by age only beyond that. The age limit is 35 minutes, because clocks differ and a message is a little older than its gift wrap. Both remember at most 100,000 messages. In TypeScript, messages with a time in the future stay until that time, so many of them can fill the cache and switch it off. We count them as sent when they arrive.
 3. TypeScript limits how many requests can wait and drops the oldest without an answer. Ours have no such limit: each one ends with an error response after `ClientOptions.Timeout`.
 4. TypeScript makes a random key when the private key is missing. `signer.New` returns an error, so a missing setting is noticed. `signer.Generate` makes a random key.
 5. TypeScript tries to publish forever while no relay answers. `ClientTransport` gives up after `ClientOptions.Timeout`, or when the response arrives without a confirmation from the relay.
@@ -79,13 +79,23 @@ Exceptions:
 | `transport/nostr-transport-deduplication.test.ts` | client: processes a decrypted inner event only once even if delivered in multiple gift-wrap envelopes | passing | `TestConformanceDeduplication_GiftWraps` |  |
 | `transport/nostr-transport-deduplication.test.ts` | server: decrypts only once for duplicate gift-wrap deliveries | passing | `TestConformanceDeduplication_GiftWraps` |  |
 | `transport/nostr-transport-deduplication.test.ts` | server: decrypts ephemeral gift wrap kind as well | passing | `TestConformanceDeduplication_GiftWraps` |  |
-| `transport/nostr-transport-deduplication.test.ts` | server: retains earliest inner event across >20,000 events within 30-minute window even after outer LRU eviction | passing | `TestConformanceDeduplication_ManyMessages` | Up to 40,000 events: exception 2 |
+| `transport/nostr-transport-deduplication.test.ts` | server: retains earliest inner event across >20,000 events within 30-minute window even after outer LRU eviction | passing | `TestConformanceDeduplication_ManyMessages` |  |
 | `transport/nostr-transport-deduplication.test.ts` | server & client: quiet-period wall-clock advance (>2 hours) does not expire retained events | passing | `TestConformanceDeduplication_Client`, `TestConformanceDeduplication_Server` |  |
-| `transport/nostr-transport-deduplication.test.ts` | server: watermark advance evicts entries older than RESUBSCRIBE_SINCE_GUARD_SECONDS | skip |  | Checks the private cache, which we limit by count: exception 2 |
+| `transport/nostr-transport-deduplication.test.ts` | server: watermark advance evicts entries older than RESUBSCRIBE_SINCE_GUARD_SECONDS | passing | `TestConformanceDedupCache_Remembers` | Only when we remember more than 40,000: exception 2 |
 | `transport/nostr-transport-deduplication.test.ts` | server: NIP-59 randomized outer timestamps do not control inner event retention | passing | `TestConformanceDeduplication_WrapTimestamps` |  |
 | `transport/nostr-transport-deduplication.test.ts` | server & client: skewed-clock events (>30 minutes behind watermark) are still accepted | passing | `TestConformanceDeduplication_Client`, `TestConformanceDeduplication_Server` |  |
 | `transport/nostr-transport-deduplication.test.ts` | server & client: invalid-signature events neither advance watermark nor enter dedup cache | passing | `TestConformanceRelayPool_ResumePoint`, `TestConformanceDeduplication_BadSignatureCopy`, `TestConformanceDeduplication_Server`, `TestConformanceInnerEvent_Signature` | The client half is in `relay` |
 | `transport/nostr-transport-deduplication.test.ts` | server: a valid future-dated event keeps earlier IDs remembered and replays suppressed | passing | `TestConformanceDeduplication_Server` |  |
+| `transport/event-dedup-cache.test.ts` | validates maxAgeSeconds and maxEntries in constructor | skip |  | Our limits are constants |
+| `transport/event-dedup-cache.test.ts` | enforces maxEntries DoS backstop by evicting oldest entries first within the age window | passing | `TestConformanceDedupCache_Remembers` |  |
+| `transport/event-dedup-cache.test.ts` | retains >20,000 events within the 30-minute window without count-based eviction | passing | `TestConformanceDedupCache_ManyMessages` |  |
+| `transport/event-dedup-cache.test.ts` | does not expire retained IDs when wall clock advances during quiet periods | passing | `TestConformanceDedupCache_Remembers` |  |
+| `transport/event-dedup-cache.test.ts` | prunes entries once newestVerifiedCreatedAt advances past createdAt + maxAgeSeconds | passing | `TestConformanceDedupCache_Remembers` | Only when we remember more than 40,000: exception 2 |
+| `transport/event-dedup-cache.test.ts` | prunes out-of-order timestamps in exact chronological order | passing | `TestConformanceDedupCache_Remembers` |  |
+| `transport/event-dedup-cache.test.ts` | does not retain already-expired skewed-clock events or regress watermark | passing | `TestConformanceDedupCache_Remembers` | Only when we remember more than 40,000: exception 2 |
+| `transport/event-dedup-cache.test.ts` | ignores duplicate adds and non-finite timestamps | passing | `TestConformanceDedupCache_Remembers` | A `nostr.Timestamp` is always a whole number |
+| `transport/event-dedup-cache.test.ts` | clear() empties entries and resets newestCreatedAt | skip |  | Every server and connection has its own log, which is never cleared |
+| `transport/event-dedup-cache.test.ts` | a future-dated event does not advance the watermark or disable dedup | passing | `TestConformanceDedupCache_Remembers` |  |
 | `transport/nostr-client/correlation-store.test.ts` | stores request with eventId | passing | `TestConformanceCorrelation_Response` |  |
 | `transport/nostr-client/correlation-store.test.ts` | stores initialize request flag | passing | `TestConformanceCorrelation_Response` |  |
 | `transport/nostr-client/correlation-store.test.ts` | restores original request id | passing | `TestConformanceCorrelation_Response` |  |

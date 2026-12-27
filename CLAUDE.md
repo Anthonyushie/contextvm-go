@@ -126,7 +126,9 @@ Nostr: fiatjaf.com/nostr (no tagged releases: keep the commit pinned in go.mod; 
 - Oversized payloads (CEP-22): messages over 48,000 bytes are split into 48,000-byte chunks inside
   notifications/progress frames with a "sha256:" digest. Open streams (CEP-41) use the same framing.
   Neither is in v0.1.0 or v0.2.0.
-- TypeScript defaults worth copying: 1,000 server sessions (LRU), 30 s timeouts, a 40,000-id dedup cache.
+- TypeScript defaults worth copying: 1,000 server sessions (LRU), 30 s timeouts.
+- Duplicate messages: always remember the last 40,000, and up to 100,000 while they are newer than 35 minutes.
+  This is stricter than TypeScript on purpose: see exception 2 of M1 in CONFORMANCE.md.
 
 ## Packages
 core, giftwrap, relay (Pool interface and fiatjaf adapter), relay/memrelay (in-memory fake), signer,

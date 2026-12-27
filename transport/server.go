@@ -99,8 +99,8 @@ type Server struct {
 	allowed    map[nostr.PubKey]bool
 	commonTags [][]string // sent with the first message to each client
 	started    atomic.Bool
-	opener     *opener      // set by Run
-	seen       *relay.Dedup // messages from clients
+	opener     *opener     // set by Run
+	seen       *messageLog // messages from clients
 	refusals   chan refusal
 	running    sync.WaitGroup // every goroutine that Run started
 
@@ -151,7 +151,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		opts:       opts,
 		allowed:    allowed,
 		commonTags: commonTags,
-		seen:       relay.NewDedup(core.DedupSize),
+		seen:       newMessageLog(core.DedupSize, core.DedupMaxSize),
 		refusals:   make(chan refusal, refusalBuffer),
 		conns:      make(map[*serverConn]bool),
 		current:    make(map[nostr.PubKey]*serverConn),
@@ -260,7 +260,7 @@ func (s *Server) handleEvent(ctx context.Context, evt nostr.Event) {
 	}
 	evt = in.event
 	log = s.opts.Logger.With("event", evt.ID.Hex(), "client", evt.PubKey.Hex())
-	if !s.seen.Add(evt.ID) {
+	if !s.seen.add(evt.ID, evt.CreatedAt) {
 		log.Debug("ignored a duplicate event")
 		return
 	}

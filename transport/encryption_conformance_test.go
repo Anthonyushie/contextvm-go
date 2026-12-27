@@ -403,48 +403,89 @@ func numberedID(n int) nostr.ID {
 	return id
 }
 
-// A server that has forgotten a gift wrap still knows the message in it.
+// When many messages have arrived since, a server or client that has forgotten a gift
+// wrap still knows the message in it.
 //
 // src/transport/nostr-transport-deduplication.test.ts: "server: retains earliest inner event across >20,000
 // events within 30-minute window even after outer LRU eviction"
 func TestConformanceDeduplication_ManyMessages(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		pool := feedPool{Pool: memrelay.New(), feed: make(chan nostr.Event)}
-		opts := serverOptions(t, pool)
-		key := &countingKeyer{Keyer: opts.Signer}
-		opts.Signer, opts.Encryption = key, core.EncryptionRequired
-		server, serverKey := startServer(t, opts)
-		client := newPeer(t, pool.Pool)
-		earliest := sealed(t, client.event(t, nostr.Event{PubKey: serverKey}, core.KindMessage, toolCall(1, "echo", `{"message":"earliest"}`)), serverKey, persistent)
-		latest := sealed(t, client.event(t, nostr.Event{PubKey: serverKey}, core.KindMessage, toolCall(2, "echo", `{"message":"latest"}`)), serverKey, persistent)
+	// The TypeScript test also fills the caches directly.
+	fill := func(o *opener, seen *messageLog) {
+		for n := range core.DedupSize {
+			o.seen.Add(numberedID(n))
+		}
+		for n := range 2 * core.DedupSize {
+			seen.add(numberedID(n), nostr.Now())
+		}
+	}
+	steps := []struct {
+		name          string
+		evt           int // 0 is the earliest message, 1 the latest
+		wantMessages  int
+		wantDecrypted int32
+	}{
+		{name: "earliest", evt: 0, wantMessages: 1, wantDecrypted: 1},
+		{name: "latest", evt: 1, wantMessages: 1, wantDecrypted: 2},
+		{name: "earliest again", evt: 0, wantMessages: 0, wantDecrypted: 3},
+	}
 
-		steps := []struct {
-			name          string
-			evt           nostr.Event
-			wantReplies   int
-			wantDecrypted int32
-		}{
-			{name: "earliest", evt: earliest, wantReplies: 1, wantDecrypted: 1},
-			{name: "latest", evt: latest, wantReplies: 1, wantDecrypted: 2},
-			{name: "earliest again", evt: earliest, wantReplies: 0, wantDecrypted: 3},
-		}
-		for i, step := range steps {
-			if i == 1 { // the TypeScript test also fills the caches directly
-				for n := range core.DedupSize {
-					server.opener.seen.Add(numberedID(n))
+	t.Run("server", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pool := feedPool{Pool: memrelay.New(), feed: make(chan nostr.Event)}
+			opts := serverOptions(t, pool)
+			key := &countingKeyer{Keyer: opts.Signer}
+			opts.Signer, opts.Encryption = key, core.EncryptionRequired
+			server, serverKey := startServer(t, opts)
+			client := newPeer(t, pool.Pool)
+			var wraps [2]nostr.Event
+			for i := range wraps {
+				message := client.event(t, nostr.Event{PubKey: serverKey}, core.KindMessage, toolCall(i, "echo", `{"message":"hi"}`))
+				wraps[i] = sealed(t, message, serverKey, persistent)
+			}
+			for i, step := range steps {
+				if i == 1 {
+					fill(server.opener, server.seen)
 				}
-				for n := range 25_000 {
-					server.seen.Add(numberedID(n))
+				pool.feed <- wraps[step.evt]
+				if got := client.receive(t); len(got) != step.wantMessages {
+					t.Errorf("%s: the server sent %d replies, want %d", step.name, len(got), step.wantMessages)
+				}
+				if got := key.decrypted.Load(); got != step.wantDecrypted {
+					t.Errorf("%s: the server has decrypted %d times, want %d", step.name, got, step.wantDecrypted)
 				}
 			}
-			pool.feed <- step.evt
-			if got := client.receive(t); len(got) != step.wantReplies {
-				t.Errorf("%s: the server sent %d replies, want %d", step.name, len(got), step.wantReplies)
+		})
+	})
+	t.Run("client", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			server := newPeer(t, memrelay.New())
+			pool := feedPool{Pool: server.pool, feed: make(chan nostr.Event)}
+			opts := testOptions(t, pool, server.pubKey)
+			key := &countingKeyer{Keyer: opts.Signer}
+			opts.Signer, opts.Encryption = key, core.EncryptionRequired
+			conn := connect(t, newTransport(t, opts))
+			clientKey, err := key.GetPublicKey(t.Context())
+			if err != nil {
+				t.Fatalf("GetPublicKey: %v", err)
 			}
-			if got := key.decrypted.Load(); got != step.wantDecrypted {
-				t.Errorf("%s: the server has decrypted %d times, want %d", step.name, got, step.wantDecrypted)
+			var wraps [2]nostr.Event
+			for i, content := range []string{notification, serverRequest} {
+				message := server.event(t, nostr.Event{PubKey: clientKey}, core.KindMessage, content)
+				wraps[i] = sealed(t, message, clientKey, persistent)
 			}
-		}
+			for i, step := range steps {
+				if i == 1 {
+					fill(conn.(*clientConn).opener, conn.(*clientConn).seen)
+				}
+				pool.feed <- wraps[step.evt]
+				if got := readAll(t, conn); len(got) != step.wantMessages {
+					t.Errorf("%s: the client read %q, want %d messages", step.name, got, step.wantMessages)
+				}
+				if got := key.decrypted.Load(); got != step.wantDecrypted {
+					t.Errorf("%s: the client has decrypted %d times, want %d", step.name, got, step.wantDecrypted)
+				}
+			}
+		})
 	})
 }
 
@@ -480,7 +521,7 @@ func TestConformanceDeduplication_WrapTimestamps(t *testing.T) {
 		pool := feedPool{Pool: memrelay.New(), feed: make(chan nostr.Event)}
 		opts := serverOptions(t, pool)
 		opts.Encryption = core.EncryptionRequired
-		_, serverKey := startServer(t, opts)
+		server, serverKey := startServer(t, opts)
 		client := newPeer(t, pool.Pool)
 		const day = 24 * time.Hour
 		start := time.Now()
@@ -503,6 +544,9 @@ func TestConformanceDeduplication_WrapTimestamps(t *testing.T) {
 			if got := client.receive(t); len(got) != step.want {
 				t.Errorf("%s: the server sent %d replies, want %d", step.name, len(got), step.want)
 			}
+		}
+		if server.seen.newest != second.CreatedAt {
+			t.Errorf("the newest message is from %d, want the time of the second message, %d", server.seen.newest, second.CreatedAt)
 		}
 	})
 }

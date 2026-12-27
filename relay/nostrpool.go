@@ -28,7 +28,6 @@ const (
 	publishRetryWait = 500 * time.Millisecond // between attempts to publish
 	publishLogWait   = 10 * time.Second       // between warnings about failed attempts
 	maxEventMessage  = 128 * 1024             // bytes of the message that carries an event
-	resumeWindow     = 30 * 60                // seconds to look back after a lost connection
 	pingInterval     = 2 * time.Minute        // between checks that a relay still answers
 	pingTimeout      = 20 * time.Second
 )
@@ -389,7 +388,7 @@ func (s *subscription) follow(ctx context.Context) (live bool, err error) {
 	// without since wants all of history, so it stays as it is.
 	filter := s.filter
 	if filter.Since != 0 {
-		filter.Since = max(filter.Since, s.newest-resumeWindow)
+		filter.Since = max(filter.Since, s.newest-nostr.Timestamp(core.ResumeWindow/time.Second))
 	}
 	sub, err := relay.Subscribe(ctx, filter, nostr.SubscriptionOptions{
 		// Turn off the library's fake EOSE. Subscribe has its own timeout.

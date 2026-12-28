@@ -3,11 +3,13 @@
 // Goroutines. Server.Run owns all of them. When it stops, it waits until they ended, but no longer
 // than core.ShutdownTimeout: Go cannot stop a tool call that ignores its context.
 //
-//   - The dispatcher is the goroutine that called Run. It alone reads events from the relays, and
-//     it alone opens, replaces, evicts and times out sessions. It never waits for a client or for a
-//     relay, so a slow client cannot delay the others. It does wait for the signer to decrypt a gift
+//   - The dispatcher is the goroutine that called Run. It alone handles the events from the relays,
+//     and it alone opens, replaces, evicts and times out sessions. It never waits for a client or for
+//     a relay, so a slow client cannot delay the others. It does wait for the signer to decrypt a gift
 //     wrap: that is quick with a local key, but a bunker (NIP-46) answers over a relay. It ends when
 //     Run's context ends.
+//   - One goroutine (admit) takes the events from the relays and keeps them until the dispatcher is
+//     ready. It drops events that are too large or too many. It ends when Run's context ends.
 //   - One goroutine per session (runSession) connects the client to MCPServer or calls OnSession,
 //     and then waits. It ends after the client's connection closed.
 //   - One goroutine (sendRefusals) sends the errors that the dispatcher answers by itself. It ends
@@ -33,7 +35,7 @@
 //     that belong to no request take the form of the client's latest message.
 //  3. Replace. The MCP SDK accepts initialize only once per session, so another initialize from the
 //     same public key opens a new session. The old one gets no more requests, and closes once it has
-//     tried to answer those it already had.
+//     tried to answer those it already had. If the server is full, it closes before that.
 //  4. Close. A connection closes when the MCP side closes it, when it was idle for IdleTimeout, when
 //     a new client needs its place (MaxSessions) or when Run ends. That ends its MCP session. The
 //     client's next request opens a new session, as in step 1.
@@ -243,7 +245,9 @@ func (s *Server) serve(ctx context.Context) error {
 	if s.opts.Announced {
 		s.running.Go(func() { s.announce(ctx) })
 	}
-	return s.dispatch(ctx, events)
+	waiting := make(chan nostr.Event, core.MaxWaitingEvents)
+	s.running.Go(func() { admit(ctx, events, waiting, s.opts.Logger) })
+	return s.dispatch(ctx, waiting)
 }
 
 // publishMetadata publishes the server's relay list and profile. They stay on the relays when the
@@ -453,11 +457,11 @@ func (s *Server) openSession(ctx context.Context, first received, stateless bool
 			s.forget(previous)
 		}
 	}
+	s.current[client] = conn
 	if len(s.conns) >= s.opts.MaxSessions {
 		s.evictOldest()
 	}
 	s.conns[conn] = true
-	s.current[client] = conn
 	s.running.Go(func() { s.runSession(conn, stateless) })
 	return conn
 }
@@ -506,11 +510,17 @@ func (s *Server) forget(conn *serverConn) {
 	}
 }
 
-// evictOldest closes the connection that was unused for longest. The caller holds s.mu.
+// evictOldest closes the connection that was unused for longest. Those that a new connection has
+// replaced go first, so a client that repeats its handshake cannot end the session of another client.
+// The caller holds s.mu.
 func (s *Server) evictOldest() {
+	replaced := func(conn *serverConn) bool { return s.current[conn.client] != conn }
 	var oldest *serverConn
 	for conn := range s.conns {
-		if oldest == nil || conn.idleSince().Before(oldest.idleSince()) {
+		switch {
+		case oldest == nil, replaced(conn) && !replaced(oldest):
+			oldest = conn
+		case replaced(conn) == replaced(oldest) && conn.idleSince().Before(oldest.idleSince()):
 			oldest = conn
 		}
 	}

@@ -546,7 +546,7 @@ func TestSilentServer(t *testing.T) {
 		message   string
 	}{
 		{name: "no answer to our handshake", stateless: true, message: `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`},
-		{name: "stuck message", message: `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"text":"` + strings.Repeat("a", 1<<20) + `"}}`},
+		{name: "stuck message", message: `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"text":"` + strings.Repeat("a", core.MaxContentSize/2) + `"}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

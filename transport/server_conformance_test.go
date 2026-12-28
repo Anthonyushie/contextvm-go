@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -286,6 +287,8 @@ func TestConformanceResponses_SentOnce(t *testing.T) {
 
 // src/transport/nostr-server-transport.dedup-response.test.ts: "re-registers the route when response
 // publish fails so a retry can succeed"
+//
+// TestConformanceEncryption_RetryKeepsWrapKind has the same for an encrypted request.
 func TestConformanceResponses_RetryAfterFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		relays := memrelay.New()
@@ -312,6 +315,36 @@ func TestConformanceResponses_RetryAfterFailure(t *testing.T) {
 		}
 		write(t, conn, progressOf(`"token-1"`))
 		client.expectMessage(t, "progress after the retry", progressOf(`"token-1"`), nil)
+	})
+}
+
+// src/transport/nostr-server/outbound-response-router.test.ts: "restores the client request id the
+// coordinator rewrote to the event id"
+//
+// We only rewrite an id that the client is using already, for example because two programs share a key.
+func TestConformanceResponses_RestoresID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := memrelay.New()
+		_, serverKey, conns := openConn(t, pool)
+		client := newPeer(t, pool)
+		first := client.send(t, serverKey, openRequest(`42`, `"first"`))
+		second := client.send(t, serverKey, openRequest(`42`, `"second"`))
+		conn := <-conns
+		rewritten := fmt.Sprintf("%q", second.ID.Hex())
+		if got, want := readAll(t, conn), []string{openRequest(`42`, `"first"`), openRequest(rewritten, `"second"`)}; !slices.Equal(got, want) {
+			t.Fatalf("the MCP side received %q, want %q", got, want)
+		}
+
+		answer := decode(t, answerTo(rewritten))
+		if err := conn.Write(t.Context(), answer); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		client.expectMessage(t, "second request", answerTo(`42`), &second)
+		if id := fmt.Sprintf("%q", core.RequestID(answer).Raw()); id != rewritten {
+			t.Errorf("Write changed the id of the caller's response to %s", id)
+		}
+		write(t, conn, answerTo(`42`))
+		client.expectMessage(t, "first request", answerTo(`42`), &first)
 	})
 }
 
@@ -422,7 +455,92 @@ func TestConformanceSessions_Lifecycle(t *testing.T) {
 	})
 }
 
+// TypeScript keeps the sessions in an LruCache. These cases say which session has to go when a server is
+// full.
+//
+// src/core/utils/lru-cache.test.ts: "starts empty, retrieves inserted values and missing keys", "preserves
+// entries at capacity and evicts the oldest when exceeded", "get makes an entry most recently used before
+// eviction", "updating a key replaces its value without growing or evicting", "updating a key makes it most
+// recently used before eviction", "delete reports removal and updates size without calling onEvict" and
+// "entries iterates from least to most recently used without reordering"
+func TestConformanceSessions_Eviction(t *testing.T) {
+	const (
+		use       = "use"       // send a request; opens a session if there is none
+		start     = "start"     // send a request that is not answered during the test
+		handshake = "handshake" // replace the session
+		end       = "end"       // the MCP side closes the session
+	)
+	type step struct {
+		client string
+		action string
+		want   string // the clients that have a session afterwards
+	}
+	tests := []struct {
+		name  string
+		max   int
+		steps []step
+	}{
+		{name: "the oldest goes", max: 2, steps: []step{{"a", use, "a"}, {"b", use, "ab"}, {"c", use, "bc"}, {"a", use, "ac"}}},
+		{name: "a used session stays", max: 2, steps: []step{{"a", use, "a"}, {"b", use, "ab"}, {"a", use, "ab"}, {"c", use, "ac"}}},
+		{name: "a handshake evicts nobody", max: 2, steps: []step{{"a", use, "a"}, {"b", use, "ab"}, {"a", handshake, "ab"}, {"b", handshake, "ab"}}},
+		{name: "a handshake during a request evicts nobody", max: 2, steps: []step{{"a", use, "a"}, {"b", start, "ab"}, {"b", handshake, "ab"}, {"b", handshake, "ab"}}},
+		{name: "a handshake counts as use", max: 2, steps: []step{{"a", use, "a"}, {"b", use, "ab"}, {"a", handshake, "ab"}, {"c", use, "ac"}}},
+		{name: "a closed session leaves its place", max: 2, steps: []step{{"a", use, "a"}, {"b", use, "ab"}, {"b", end, "a"}, {"c", use, "ac"}}},
+		{name: "in order of use", max: 3, steps: []step{
+			{"a", use, "a"}, {"b", use, "ab"}, {"c", use, "abc"}, {"a", use, "abc"}, {"b", handshake, "abc"},
+			{"d", use, "abd"}, {"e", use, "bde"}, {"f", use, "def"},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := memrelay.New()
+				opts := serverOptions(t, pool)
+				opts.MaxSessions = tt.max
+				server, serverKey := startServer(t, opts)
+				clients := make(map[string]*peer)
+				for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
+					clients[name] = newPeer(t, pool)
+				}
+				if open := server.openSessions(); open != 0 {
+					t.Fatalf("a new server has %d sessions", open)
+				}
+				for i, step := range tt.steps {
+					client := clients[step.client]
+					switch step.action {
+					case use:
+						client.send(t, serverKey, toolCall(i, "echo", `{"message":"hi"}`))
+						client.receiveOne(t)
+					case start:
+						client.send(t, serverKey, toolCall(i, "wait", `{"seconds":3600}`))
+						client.expectNothing(t, "start")
+					case handshake:
+						client.send(t, serverKey, initialize)
+						client.receiveOne(t)
+					case end:
+						server.connection(client.pubKey).Close()
+						synctest.Wait()
+					}
+					var open string
+					for _, name := range slices.Sorted(maps.Keys(clients)) {
+						if server.connection(clients[name].pubKey) != nil {
+							open += name
+						}
+					}
+					if open != step.want || server.openSessions() > tt.max {
+						t.Errorf("step %d, %s %s: %q have a session and %d connections are open, want %q and at most %d",
+							i, step.client, step.action, open, server.openSessions(), step.want, tt.max)
+					}
+				}
+			})
+		})
+	}
+}
+
 // src/transport/nostr-server/session-store.test.ts: "should iterate over all sessions"
+//
+// src/transport/nostr-server/outbound-notification-broadcaster.test.ts: "continues to broadcast unrelated
+// notifications to initialized sessions"
 func TestConformanceSessions_NotifiesEveryClient(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := memrelay.New()
@@ -494,6 +612,9 @@ func TestConformanceServerCorrelation_Routes(t *testing.T) {
 
 // src/transport/nostr-server/correlation-store.test.ts: "returns undefined for unknown event id", "returns
 // and removes the route atomically" and "returns undefined for unknown token"
+//
+// src/transport/nostr-server/outbound-response-router.test.ts: "still errors when neither route nor snapshot
+// exists"
 func TestConformanceServerCorrelation_AnswersOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := memrelay.New()
@@ -556,6 +677,11 @@ func TestConformanceServerCorrelation_RepeatedToken(t *testing.T) {
 // progress tokens for all removed routes", "removes all routes" and "removes all progress tokens"
 //
 // src/transport/nostr-server/session-store.test.ts: "should clear all sessions"
+//
+// src/transport/nostr-server/outbound-response-router.test.ts: "does not send when the client has no active
+// session"
+//
+// src/core/utils/lru-cache.test.ts: "onEvict receives the evicted key and its current value once"
 func TestConformanceServerCorrelation_ClosedSession(t *testing.T) {
 	tests := []struct {
 		name  string

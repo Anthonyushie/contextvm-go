@@ -80,6 +80,8 @@ const (
 	DedupSize          = 40000            // event ids remembered to drop duplicates
 	DedupMaxSize       = 100000           // message ids remembered while they are newer than DedupWindow
 	OversizedThreshold = 48000            // message bytes before splitting (CEP-22)
+	MaxContentSize     = 1024 * 1024      // content bytes of an event; a larger one is dropped unread
+	MaxWaitingEvents   = 1000             // events that wait to be handled; more are dropped unread
 )
 
 // After a lost connection, a relay sends the events of the last ResumeWindow again.

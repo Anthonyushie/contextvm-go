@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -176,6 +177,9 @@ func TestConformanceEncryption_WrapKinds(t *testing.T) {
 // src/transport/capability-negotiator.test.ts: "returns undefined for unencrypted replies regardless of
 // policy", "pins the wrap kind under EPHEMERAL and PERSISTENT policies" and "mirrors the request wrap kind
 // under OPTIONAL policy"
+//
+// src/transport/nostr-server/outbound-response-router.test.ts: "mirrors the wrap kind recorded for the
+// request event"
 func TestConformanceEncryption_MirrorsWrapKind(t *testing.T) {
 	tests := []struct {
 		mode          core.GiftWrapMode
@@ -203,6 +207,83 @@ func TestConformanceEncryption_MirrorsWrapKind(t *testing.T) {
 			})
 		})
 	}
+}
+
+// src/transport/nostr-server/outbound-response-router.test.ts: "re-registers the route with its request event
+// when the send fails"
+//
+// The answer keeps the form of its request, even if the client has sent another form in the meantime.
+func TestConformanceEncryption_RetryKeepsWrapKind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relays := memrelay.New()
+		pool := &flakyPool{Pool: relays}
+		opts := serverOptions(t, pool)
+		opts.Encryption = core.EncryptionOptional
+		_, serverKey, conns := openConnWith(t, opts)
+		client := newPeer(t, relays)
+		client.sendSealed(t, serverKey, persistent, openRequest(`1`, ``))
+		conn := <-conns
+		write(t, conn, answerTo(`1`)) // has the common tags, which the next answers then do not have
+		client.receiveOne(t)
+
+		request := client.sendSealed(t, serverKey, ephemeral, openRequest(`2`, ``))
+		synctest.Wait()
+		pool.down = true
+		if err := conn.Write(t.Context(), decode(t, answerTo(`2`))); err == nil {
+			t.Fatal("Write worked while the relay is down")
+		}
+		pool.down = false
+		client.sendSealed(t, serverKey, plaintext, notification)
+		synctest.Wait()
+		write(t, conn, answerTo(`2`))
+		client.expectSealed(t, "retry", answerTo(`2`), ephemeral, &request)
+	})
+}
+
+// Relays store gift wraps of kind 1059. A client that only sends the other kind, without saying what it
+// supports, never gets one of those, whatever the server sends.
+//
+// src/transport/wrap-kind-mirror.e2e.test.ts: "every server outbound form mirrors the ephemeral request wrap"
+func TestConformanceEncryption_NothingStored(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := memrelay.New()
+		client, stranger := newPeer(t, pool), newPeer(t, pool)
+		opts := serverOptions(t, pool)
+		opts.Encryption = core.EncryptionOptional
+		opts.Announced, opts.Allowed = true, []nostr.PubKey{client.pubKey}
+		finish := make(chan struct{})
+		mcp.AddTool(opts.MCPServer, &mcp.Tool{Name: "slow"}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			progress := &mcp.ProgressNotificationParams{ProgressToken: req.Params.GetProgressToken(), Progress: 1}
+			if err := req.Session.NotifyProgress(ctx, progress); err != nil {
+				t.Errorf("NotifyProgress: %v", err)
+			}
+			<-finish
+			return nil, nil, nil
+		})
+		_, serverKey := startServer(t, opts)
+
+		// expect fails unless exactly one message with this text arrives, in an ephemeral gift wrap.
+		expect := func(to *peer, step, text string) {
+			t.Helper()
+			evt, wrapKind := to.open(t, to.receiveOne(t))
+			if !strings.Contains(evt.Content, text) || wrapKind != ephemeral {
+				t.Errorf("%s: received %s as %s, want %s in it, as %s", step, evt.Content, formName(wrapKind), text, formName(ephemeral))
+			}
+		}
+		client.sendSealed(t, serverKey, ephemeral, initialize)
+		expect(client, "handshake", `"protocolVersion"`)
+		client.sendSealed(t, serverKey, ephemeral, initialized)
+		client.sendSealed(t, serverKey, ephemeral, openRequest(`1`, `"token"`))
+		expect(client, "progress", `"notifications/progress"`)
+		mcp.AddTool(opts.MCPServer, &mcp.Tool{Name: "new"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+			return nil, nil, nil
+		})
+		expect(client, "notification for every client", `"notifications/tools/list_changed"`)
+		close(finish)
+		expect(client, "answer", `"result"`)
+		stranger.sendSealed(t, serverKey, ephemeral, initialize)
+		expect(stranger, "refusal", `"Unauthorized"`)
+	})
 }
 
 // A message counts only if the client in it signed it, and a forged copy does not get

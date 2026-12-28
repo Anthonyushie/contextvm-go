@@ -6,13 +6,13 @@
 
 | Milestone                          | Cases | Passing | Skipped | Later | To port |
 | ---------------------------------- | ----: | ------: | ------: | ----: | ------: |
-| M1: client transport               |   133 |      93 |      23 |    17 |       0 |
-| M2: server                         |   109 |      51 |      39 |    19 |       0 |
-| M3: encryption                     |    14 |      14 |       0 |     0 |       0 |
+| M1: client transport               |   157 |     110 |      28 |    19 |       0 |
+| M2: server                         |   159 |      77 |      53 |    29 |       0 |
+| M3: encryption                     |    15 |      15 |       0 |     0 |       0 |
 | M4: discovery                      |    37 |      20 |       1 |    16 |       0 |
 | M5: gateway, proxy, CLI and v0.1.0 |    18 |      17 |       1 |     0 |       0 |
-| M6: CEP-8 payments                 |     0 |       0 |       0 |     0 |       0 |
-| Total                              |   311 |     195 |      64 |    52 |       0 |
+| M6: CEP-8 payments                 |     9 |       0 |       9 |     0 |       0 |
+| Total                              |   395 |     239 |      92 |    64 |       0 |
 
 <!-- End of the summary -->
 
@@ -51,6 +51,7 @@ Exceptions:
 6. TypeScript keeps the first event with the server's tags, so a program can also read custom tags. `ServerInfo` returns only the tags that we know: name, about, website, picture and the capabilities.
 7. The TypeScript client chooses its relays when it connects. With us, a program calls `ResolveRelays` first and passes the result on. Without discovery relays, TypeScript asks six public relays that are built in. We only ever contact relays that the program names.
 8. `ClientTransport` adds a tag `["nonce", <random text>]` to every message. The ContextVM spec does not have this tag, and servers ignore it. An event id depends only on the key, the time in seconds, the tags and the content. So without the tag, two programs with the same key that send the same request in the same second send the same event, and the server ignores the second one as a duplicate. With the TypeScript client, this can still happen.
+9. TypeScript handles five messages at a time, lets 100 more wait, and drops the rest without a word. We handle one at a time, let 1,000 wait, and log what we drop. Relays pass messages on faster than we can decrypt them, so with 100 places we would lose messages when about 170 clients write at the same moment. With 1,000 places, that takes about 1,700. A server has at most 1,000 sessions by default.
 
 | TypeScript file | Case | Status | Go test | Notes |
 | --- | --- | --- | --- | --- |
@@ -187,6 +188,30 @@ Exceptions:
 | `relay/applesauce-relay-pool.publish-abort.test.ts` | a RelayEventTimeoutError on a connected relay is retried, not a terminal rejection | skip |  | Error types of the applesauce library; `RetriesWithoutAnswer` covers a missing answer |
 | `relay/applesauce-relay-pool.publish-abort.test.ts` | a bare suspendable-timeout error on a connected relay is retried, not a terminal rejection | skip |  | Error types of the applesauce library; `RetriesWithoutAnswer` covers a missing answer |
 | `relay/applesauce-relay-pool.publish-abort.test.ts` | an attempt does not retry inside applesauce (the pool owns the retry loop) | skip |  | An option of the applesauce library |
+| `transport/inbound-limits.test.ts` | drops oversized ASCII and UTF-8 payloads before invoking event processing | passing | `TestConformanceInbound_ContentSize` | The limit is 1 MiB. The server and the client both have it |
+| `core/utils/task-queue.test.ts` | bounds waiting work while preserving concurrency and recovering capacity | passing | `TestConformanceInbound_WaitingEvents` | With other numbers: exception 9 |
+| `transport/nostr-client/server-identity.test.ts` | accepts a valid 64-character lowercase hex pubkey | passing | `TestConformanceServerIdentity_Parse` | Not if no private key can belong to it: `fiatjaf.com/nostr` checks that |
+| `transport/nostr-client/server-identity.test.ts` | accepts uppercase and mixed-case hex pubkeys | passing | `TestConformanceServerIdentity_Parse` |  |
+| `transport/nostr-client/server-identity.test.ts` | accepts a valid npub and returns the underlying pubkey | passing | `TestConformanceServerIdentity_Parse` |  |
+| `transport/nostr-client/server-identity.test.ts` | accepts an nprofile with relay hints | passing | `TestConformanceServerIdentity_Parse` |  |
+| `transport/nostr-client/server-identity.test.ts` | accepts an nprofile without relay hints | passing | `TestConformanceServerIdentity_Parse` |  |
+| `transport/nostr-client/server-identity.test.ts` | throws the stable transport-facing error for malformed input | passing | `TestConformanceServerIdentity_Parse` | The error does not repeat the input: exception 1 |
+| `transport/nostr-client/server-identity.test.ts` | throws for unsupported nip19 identifiers (e.g. nsec) | passing | `TestConformanceServerIdentity_Parse` | The error does not repeat the input: exception 1 |
+| `transport/nostr-client/server-identity.test.ts` | throws for empty input | passing | `TestConformanceServerIdentity_Parse` |  |
+| `transport/nostr-client/server-identity.test.ts` | throws for hex input that is too short or too long | passing | `TestConformanceServerIdentity_Parse` |  |
+| `transport/nostr-client/server-identity.test.ts` | throws for non-hex characters of the right length | passing | `TestConformanceServerIdentity_Parse` |  |
+| `transport/nostr-client/server-metadata-store.test.ts` | starts with default | passing | `TestConformanceServerMetadata_Tags` |  |
+| `transport/nostr-client/server-metadata-store.test.ts` | stores, replaces and retrieves the initialize event | skip |  | We keep the tags that we know, not the event: exception 6 |
+| `transport/nostr-client/server-metadata-store.test.ts` | parses a valid initialize result from the event envelope | skip |  | The MCP client of the Go SDK reads the initialize result |
+| `transport/nostr-client/server-metadata-store.test.ts` | returns undefined for %s without retaining a previous result | skip |  | The MCP client of the Go SDK reads the initialize result. The TypeScript test runs twice, with malformed JSON and with null |
+| `transport/nostr-client/server-metadata-store.test.ts` | stores list envelopes independently and replaces only the selected list | later |  | CEP-8: price tags |
+| `transport/nostr-client/server-metadata-store.test.ts` | oversized-transfer support stays enabled after false updates | passing | `TestConformanceServerMetadata_Tags` | Only the flag. The transfers are CEP-22 |
+| `transport/nostr-client/server-metadata-store.test.ts` | open-stream support stays enabled after false updates | passing | `TestConformanceServerMetadata_Tags` | Only the flag. The streams are CEP-41 |
+| `transport/nostr-client/server-metadata-store.test.ts` | stores and replaces the payment-interaction mode | later |  | M6, CEP-8: payment interaction |
+| `transport/nostr-client/server-metadata-store.test.ts` | reads descriptive tags from the initialize event and uses the first match | passing | `TestConformanceServerMetadata_Tags` | With `ServerInfo` |
+| `transport/nostr-client/server-metadata-store.test.ts` | encryption support requires one-element flag tags | passing | `TestConformanceServerMetadata_Tags` |  |
+| `transport/nostr-client/server-metadata-store.test.ts` | clear restores all default values | skip |  | Every connection starts empty, so there is nothing to clear |
+| `transport/nostr-client/server-metadata-store.test.ts` | clear is safe on an empty store | skip |  | Every connection starts empty, so there is nothing to clear |
 
 ## M2: server
 
@@ -196,7 +221,9 @@ Exceptions:
 
 1. TypeScript keeps at most 10,000 open requests of all clients together, and forgets the oldest without an answer. We have no such limit: a request is open until it is answered or cancelled, or until its session closes.
 2. TypeScript drops progress when its token belongs to no open request. We send it with only the `p` tag, because each client has its own session and we know who it is for.
-3. We do not offer the options `isPubkeyAllowed`, `excludedCapabilities`, `isCapabilityExcluded`, `injectClientPubkey`, `injectRequestEventId` and `inboundMiddleware`. `ServerOptions.Allowed` is a fixed list, and it covers every message.
+3. We do not offer the options `isPubkeyAllowed`, `excludedCapabilities`, `isCapabilityExcluded`, `injectClientPubkey`, `injectRequestEventId`, `inboundMiddleware` and `matchesSubResource`. `ServerOptions.Allowed` is a fixed list, and it covers every message. A client that subscribed to a resource gets the updates of exactly that URI.
+4. In TypeScript, the transport remembers who subscribed to a resource, because the clients share one MCP session. With us, each client has its own MCP session, so the MCP server knows it. `MCPServer` sends `notifications/resources/updated` only to subscribers. With `OnSession` and in the gateway, we pass on every update that the MCP server sends to this client. TypeScript drops those for a resource that the client did not subscribe to. MCP allows them: the URI can belong to a part of the resource that the client subscribed to.
+5. When a client sends `initialize` again, its open requests still get their answers, as in TypeScript. If the server is full, they do not: the old session then makes room for the new one, so that no other client loses its session.
 
 | TypeScript file | Case | Status | Go test | Notes |
 | --- | --- | --- | --- | --- |
@@ -309,10 +336,60 @@ Exceptions:
 | `transport/capability-negotiator.test.ts` | returns undefined for unencrypted replies regardless of policy | passing | `TestConformanceEncryption_MirrorsWrapKind` | The reply is in plaintext too |
 | `transport/capability-negotiator.test.ts` | pins the wrap kind under EPHEMERAL and PERSISTENT policies | passing | `TestConformanceEncryption_MirrorsWrapKind` |  |
 | `transport/capability-negotiator.test.ts` | mirrors the request wrap kind under OPTIONAL policy | passing | `TestConformanceEncryption_MirrorsWrapKind` | A gift wrap without a known kind does not exist here |
+| `core/utils/lru-cache.test.ts` | starts empty, retrieves inserted values and missing keys | passing | `TestConformanceSessions_Eviction` | For the sessions, which TypeScript keeps in this cache |
+| `core/utils/lru-cache.test.ts` | preserves entries at capacity and evicts the oldest when exceeded | passing | `TestConformanceSessions_Eviction` |  |
+| `core/utils/lru-cache.test.ts` | get makes an entry most recently used before eviction | passing | `TestConformanceSessions_Eviction` | A message counts as use |
+| `core/utils/lru-cache.test.ts` | updating a key replaces its value without growing or evicting | passing | `TestConformanceSessions_Eviction` | A client that sends `initialize` again. During a request: exception 5 |
+| `core/utils/lru-cache.test.ts` | updating a key makes it most recently used before eviction | passing | `TestConformanceSessions_Eviction` | A client that sends `initialize` again |
+| `core/utils/lru-cache.test.ts` | onEvict receives the evicted key and its current value once | passing | `TestConformanceServerCorrelation_ClosedSession` | The MCP session of the evicted client ends |
+| `core/utils/lru-cache.test.ts` | has checks membership without changing recency | skip |  | We have no such method |
+| `core/utils/lru-cache.test.ts` | stores and retrieves an empty-string key | skip |  | The keys are public keys, which are never empty |
+| `core/utils/lru-cache.test.ts` | evicts an empty-string key when it is the oldest entry | skip |  | The keys are public keys, which are never empty |
+| `core/utils/lru-cache.test.ts` | delete reports removal and updates size without calling onEvict | passing | `TestConformanceSessions_Eviction` | A session that the MCP side closed leaves its place to another |
+| `core/utils/lru-cache.test.ts` | clear empties the cache without calling onEvict and allows reuse | skip |  | A server that stopped cannot run again |
+| `core/utils/lru-cache.test.ts` | entries iterates from least to most recently used without reordering | passing | `TestConformanceSessions_Eviction` | The order in which sessions are evicted |
+| `transport/nostr-server/inbound-coordinator.test.ts` | records a subscription when subscribe is forwarded and removes it when unsubscribe is forwarded | passing | `TestConformanceSubscriptions_Routing` |  |
+| `transport/nostr-server/inbound-coordinator.test.ts` | does not record a subscription when a middleware drops the request | skip |  | `inboundMiddleware` is an option we do not offer: exception 3 |
+| `transport/nostr-server/inbound-coordinator.test.ts` | keeps an existing subscription when a dropped unsubscribe never reaches the server | skip |  | `inboundMiddleware` is an option we do not offer: exception 3 |
+| `transport/nostr-server/inbound-coordinator.test.ts` | clears a client's subscriptions when authorization rejects it | skip |  | Who is allowed never changes, because `isPubkeyAllowed` is an option we do not offer: exception 3 |
+| `transport/nostr-server/inbound-coordinator.test.ts` | rejects unknown payment_interaction on a request with -32602 and keeps explicit_gating | later |  | M6, CEP-8: payment interaction |
+| `transport/nostr-server/inbound-coordinator.test.ts` | ignores unknown payment_interaction on a notification without changing the session | later |  | M6, CEP-8: payment interaction |
+| `transport/nostr-server/inbound-coordinator.test.ts` | keeps negotiated mode after rejecting an unknown value | later |  | M6, CEP-8: payment interaction |
+| `transport/nostr-server/inbound-coordinator.test.ts` | keeps negotiated mode when initialize carries an unknown payment_interaction | later |  | M6, CEP-8: payment interaction |
+| `transport/nostr-server/inbound-coordinator.test.ts` | still renegotiates on initialize without a payment_interaction tag | later |  | M6, CEP-8: payment interaction |
+| `transport/nostr-server/outbound-notification-broadcaster.test.ts` | routes resource updates only to subscribers | passing | `TestConformanceSubscriptions_Routing` | With `MCPServer`. With `OnSession` and in the gateway: exception 4 |
+| `transport/nostr-server/outbound-notification-broadcaster.test.ts` | does not broadcast resource updates for an unknown URI | passing | `TestConformanceSubscriptions_Routing` | With `MCPServer`: exception 4 |
+| `transport/nostr-server/outbound-notification-broadcaster.test.ts` | routes a resource update to every subscriber, and only those subscribers | passing | `TestConformanceSubscriptions_Routing` | With `MCPServer`: exception 4 |
+| `transport/nostr-server/outbound-notification-broadcaster.test.ts` | sends one update when a client matches both parent and exact subscriptions | skip |  | `matchesSubResource` is an option we do not offer: exception 3 |
+| `transport/nostr-server/outbound-notification-broadcaster.test.ts` | does not fall back to generic broadcast when a resource URI is missing | passing | `TestConformanceSubscriptions_Routing` | With `MCPServer`: exception 4 |
+| `transport/nostr-server/outbound-notification-broadcaster.test.ts` | continues to broadcast unrelated notifications to initialized sessions | passing | `TestConformanceSessions_NotifiesEveryClient` |  |
+| `transport/nostr-server/outbound-response-router.test.ts` | mirrors the wrap kind recorded for the request event | passing | `TestConformanceEncryption_MirrorsWrapKind` |  |
+| `transport/nostr-server/outbound-response-router.test.ts` | sends without a wrap-kind hint when no route is recorded | skip |  | We send no response without its request |
+| `transport/nostr-server/outbound-response-router.test.ts` | restores the client request id the coordinator rewrote to the event id | passing | `TestConformanceResponses_RestoresID` | We rewrite an id only if the client has another open request with it |
+| `transport/nostr-server/outbound-response-router.test.ts` | keeps the response id as-is when no route is recorded | skip |  | We send no response without its request |
+| `transport/nostr-server/outbound-response-router.test.ts` | does not send when the client has no active session | passing | `TestConformanceServerCorrelation_ClosedSession` |  |
+| `transport/nostr-server/outbound-response-router.test.ts` | re-registers the route with its request event when the send fails | passing | `TestConformanceEncryption_RetryKeepsWrapKind` | The retry has the same e tag and gift wrap kind |
+| `transport/nostr-server/outbound-response-router.test.ts` | delivers from the snapshot when the live route was popped by duplicate-delivery cleanup | later |  | M6, CEP-8: responses to paid requests |
+| `transport/nostr-server/outbound-response-router.test.ts` | delivers from the snapshot session when the paying client was evicted | later |  | M6, CEP-8: responses to paid requests |
+| `transport/nostr-server/outbound-response-router.test.ts` | restores the snapshot when snapshot delivery fails, so a retry still delivers after eviction | later |  | M6, CEP-8: responses to paid requests |
+| `transport/nostr-server/outbound-response-router.test.ts` | still errors when neither route nor snapshot exists | passing | `TestConformanceServerCorrelation_AnswersOnce` |  |
+| `transport/nostr-server/subscription-store.test.ts` | tracks subscriptions idempotently | passing | `TestConformanceSubscriptions_Routing` |  |
+| `transport/nostr-server/subscription-store.test.ts` | removes subscriptions idempotently | passing | `TestConformanceSubscriptions_Routing` |  |
+| `transport/nostr-server/subscription-store.test.ts` | keeps unrelated subscriptions when one relationship is removed | passing | `TestConformanceSubscriptions_Routing` |  |
+| `transport/nostr-server/subscription-store.test.ts` | removes every subscription for an evicted client | passing | `TestConformanceSubscriptions_ClosedSession` |  |
+| `transport/nostr-server/subscription-store.test.ts` | clears every subscription | passing | `TestConformanceSubscriptions_ClosedSession` | When the server stops |
+| `transport/nostr-server/subscription-store.test.ts` | does not expose its mutable subscriber index | skip |  | The MCP SDK keeps the subscriptions |
+| `transport/nostr-server/subscription-store.test.ts` | matches only exact URIs when no sub-resource matcher is provided | passing | `TestConformanceSubscriptions_Routing` |  |
+| `transport/nostr-server/subscription-store.test.ts` | uses server-defined sub-resource matching and sends once per client | skip |  | `matchesSubResource` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.drop-cleanup.test.ts` | releases the route and writer reservation when middleware drops a request | skip |  | `inboundMiddleware` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.drop-cleanup.test.ts` | releases the route and writer reservation when the middleware chain throws | skip |  | `inboundMiddleware` is an option we do not offer: exception 3 |
+| `transport/nostr-server-transport.drop-cleanup.test.ts` | keeps reaping via the normal response path when the request is forwarded | later |  | CEP-41: open streams |
+| `transport/nostr-server-transport.drop-cleanup.test.ts` | lifts the probe-eviction blacklist once the client re-establishes a session | later |  | CEP-41: open streams |
+| `transport/nostr-server-transport.resource-updates.test.ts` | routes resources/updated only to clients subscribed to that resource | passing | `TestConformanceServer_ResourceUpdates` | With `MCPServer`: exception 4. Without the sub-resource: exception 3 |
 
 ## M3: encryption
 
-File paths start in `src/`. The encryption cases of `transport/nostr-transport-deduplication.test.ts` are in the M1 table. Those of `transport/nostr-server-transport.test.ts`, `transport/nostr-server-transport.dedup-response.test.ts` and `transport/capability-negotiator.test.ts` are in the M2 table.
+File paths start in `src/`. The encryption cases of `transport/nostr-transport-deduplication.test.ts` are in the M1 table. Those of `transport/nostr-server-transport.test.ts`, `transport/nostr-server-transport.dedup-response.test.ts`, `transport/nostr-server/outbound-response-router.test.ts` and `transport/capability-negotiator.test.ts` are in the M2 table.
 
 Exceptions:
 
@@ -336,6 +413,7 @@ Exceptions:
 | `transport/nostr-transport-encryption.test.ts` | server optional should switch first response to kind 21059 when client first request advertises support_encryption_ephemeral | passing | `TestConformanceEncryption_WrapKinds` | Requests without a handshake |
 | `transport/nostr-server-transport.inner-event-verification.test.ts` | rejects a decrypted inner event with an invalid signature | passing | `TestConformanceInnerEvent_Signature` |  |
 | `transport/nostr-server-transport.inner-event-verification.test.ts` | accepts a decrypted inner event with a valid signature | passing | `TestConformanceInnerEvent_Signature` |  |
+| `transport/wrap-kind-mirror.e2e.test.ts` | every server outbound form mirrors the ephemeral request wrap | passing | `TestConformanceEncryption_NothingStored` | The answer, progress, a notification for every client and a refusal |
 
 ## M4: discovery
 
@@ -419,3 +497,17 @@ Exceptions:
 | `proxy/proxy-gateway-e2e.test.ts` | should handle error cases through proxy-gateway chain | passing | `TestConformanceProxy_Gateway` |  |
 
 ## M6: CEP-8 payments
+
+File paths start in `src/`. The payment cases in the files of the other milestones are in their tables.
+
+| TypeScript file | Case | Status | Go test | Notes |
+| --- | --- | --- | --- | --- |
+| `core/utils/base64.test.ts` | returns empty string for empty input | skip |  | Only the LNbits payments need Base64, and `encoding/base64` of Go does it |
+| `core/utils/base64.test.ts` | encodes plain ASCII credentials correctly | skip |  | Only the LNbits payments need Base64, and `encoding/base64` of Go does it |
+| `core/utils/base64.test.ts` | produces two padding characters for a one-byte input | skip |  | Only the LNbits payments need Base64, and `encoding/base64` of Go does it |
+| `core/utils/base64.test.ts` | produces one padding character for a two-byte input | skip |  | Only the LNbits payments need Base64, and `encoding/base64` of Go does it |
+| `core/utils/base64.test.ts` | produces no padding characters for a three-byte input | skip |  | Only the LNbits payments need Base64, and `encoding/base64` of Go does it |
+| `core/utils/base64.test.ts` | encodes a string containing a two-byte UTF-8 sequence (é) | skip |  | Only the LNbits payments need Base64, and `encoding/base64` of Go does it |
+| `core/utils/base64.test.ts` | encodes Basic Auth credentials with non-ASCII characters | skip |  | Only the LNbits payments need Base64, and `encoding/base64` of Go does it |
+| `core/utils/base64.test.ts` | encodes Japanese hiragana (three-byte UTF-8 sequences) | skip |  | Only the LNbits payments need Base64, and `encoding/base64` of Go does it |
+| `core/utils/base64.test.ts` | produces identical output on repeated calls with the same input | skip |  | Only the LNbits payments need Base64, and `encoding/base64` of Go does it |

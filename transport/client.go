@@ -132,7 +132,9 @@ func (t *ClientTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 		serverCapabilities: t.opts.ServerCapabilities,
 	}
 	t.conn.Store(c)
-	go c.readEvents(events)
+	waiting := make(chan nostr.Event, core.MaxWaitingEvents)
+	go admit(connCtx, events, waiting, t.opts.Logger) // ends when the connection closes
+	go c.readEvents(waiting)
 	return c, nil
 }
 
@@ -285,10 +287,13 @@ func (c *clientConn) send(ctx context.Context, msg jsonrpc.Message) error {
 	return nil
 }
 
-// readEvents handles incoming events until the subscription ends.
+// readEvents handles incoming events until the connection closes or the subscription ends.
 func (c *clientConn) readEvents(events <-chan nostr.Event) {
 	defer c.Close() // also when the pool ended the subscription
 	for evt := range events {
+		if c.ctx.Err() != nil {
+			return // nobody reads the events that still wait
+		}
 		c.handleEvent(evt)
 	}
 }

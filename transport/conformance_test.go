@@ -569,3 +569,107 @@ func TestConformanceRelays_Order(t *testing.T) {
 		})
 	}
 }
+
+// src/transport/nostr-client/server-identity.test.ts: "accepts a valid 64-character lowercase hex pubkey",
+// "accepts uppercase and mixed-case hex pubkeys", "accepts a valid npub and returns the underlying pubkey",
+// "accepts an nprofile with relay hints", "accepts an nprofile without relay hints", "throws the stable
+// transport-facing error for malformed input", "throws for unsupported nip19 identifiers (e.g. nsec)",
+// "throws for empty input", "throws for hex input that is too short or too long" and "throws for non-hex
+// characters of the right length"
+func TestConformanceServerIdentity_Parse(t *testing.T) {
+	keys := signer.Generate()
+	hex := keys.PubKeyHex
+	pubKey, err := nostr.PubKeyFromHex(hex)
+	if err != nil {
+		t.Fatalf("PubKeyFromHex: %v", err)
+	}
+	relays := []string{"wss://relay.one.example", "wss://relay.two.example"}
+	tests := []struct {
+		name       string
+		input      string
+		valid      bool
+		wantRelays []string
+	}{
+		{name: "hex", input: hex, valid: true},
+		{name: "upper case hex", input: strings.ToUpper(hex), valid: true},
+		{name: "mixed case hex", input: hex[:32] + strings.ToUpper(hex[32:]), valid: true},
+		{name: "npub", input: keys.Npub, valid: true},
+		{name: "nprofile with relays", input: nip19.EncodeNprofile(pubKey, relays), valid: true, wantRelays: relays},
+		{name: "nprofile without relays", input: nip19.EncodeNprofile(pubKey, nil), valid: true},
+		{name: "malformed", input: "not-a-valid-identity"},
+		{name: "nsec", input: keys.Nsec},
+		{name: "empty", input: ""},
+		{name: "too short", input: hex[:63]},
+		{name: "too long", input: hex + "a"},
+		{name: "not hex", input: strings.Repeat("g", 64)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, gotRelays, err := parseServer(tt.input)
+			if !tt.valid {
+				if want := "server is not a valid npub, nprofile or hex public key"; err == nil || err.Error() != want {
+					t.Errorf("error = %v, want %q", err, want)
+				}
+				return
+			}
+			if err != nil || got != pubKey || !slices.Equal(gotRelays, tt.wantRelays) {
+				t.Errorf("parseServer returned %s, %q and %v, want %s and %q", got.Hex(), gotRelays, err, hex, tt.wantRelays)
+			}
+		})
+	}
+}
+
+// src/transport/nostr-client/server-metadata-store.test.ts: "starts with default", "oversized-transfer
+// support stays enabled after false updates", "open-stream support stays enabled after false updates",
+// "reads descriptive tags from the initialize event and uses the first match" and "encryption support
+// requires one-element flag tags"
+//
+// TestClientLearnsServerInfo has more cases.
+func TestConformanceServerMetadata_Tags(t *testing.T) {
+	tests := []struct {
+		name             string
+		messages         [][][]string // the tags of each message from the server
+		wantInfo         core.ServerInfo
+		wantCapabilities core.PeerCapabilities
+	}{
+		{name: "nothing received"},
+		{
+			name: "the first of several tags counts",
+			messages: [][][]string{{
+				{"name", "Test server"}, {"name", "Latter server"}, {"about", "Test description"},
+				{"website", "https://example.com"}, {"website", "https://latterexample.com"}, {"picture", "https://example.com/avatar.png"},
+			}},
+			wantInfo: core.ServerInfo{
+				Name: "Test server", About: "Test description",
+				Website: "https://example.com", Picture: "https://example.com/avatar.png",
+			},
+		},
+		{name: "encryption", messages: [][][]string{{{"support_encryption"}}}, wantCapabilities: core.PeerCapabilities{Encryption: true}},
+		{name: "ephemeral encryption", messages: [][][]string{{{"support_encryption_ephemeral"}}}, wantCapabilities: core.PeerCapabilities{EphemeralEncryption: true}},
+		{name: "flags with a value", messages: [][][]string{{{"support_encryption", "true"}, {"support_encryption_ephemeral", "true"}}}},
+		{name: "oversized transfer, then nothing", messages: [][][]string{{{"support_oversized_transfer"}}, {}}, wantCapabilities: core.PeerCapabilities{OversizedTransfer: true}},
+		{name: "open stream, then nothing", messages: [][][]string{{{"support_open_stream"}}, {}}, wantCapabilities: core.PeerCapabilities{OpenStream: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := memrelay.New()
+				server := newPeer(t, pool)
+				opts := testOptions(t, pool, server.pubKey)
+				transport := newTransport(t, opts)
+				conn := connect(t, transport)
+				clientKey, err := opts.Signer.GetPublicKey(t.Context())
+				if err != nil {
+					t.Fatalf("GetPublicKey: %v", err)
+				}
+				for _, tags := range tt.messages {
+					server.send(t, clientKey, notification, tags...)
+				}
+				readAll(t, conn)
+				if info, capabilities := transport.ServerInfo(); info != tt.wantInfo || capabilities != tt.wantCapabilities {
+					t.Errorf("ServerInfo returned %+v and %+v, want %+v and %+v", info, capabilities, tt.wantInfo, tt.wantCapabilities)
+				}
+			})
+		})
+	}
+}

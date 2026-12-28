@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -243,14 +244,16 @@ func TestConformanceServer_NothingInjected(t *testing.T) {
 	})
 }
 
-// slowPool takes a second to publish an event, and counts them.
+// slowPool takes a second to publish an event, and counts the messages.
 type slowPool struct {
 	relay.Pool
 	published atomic.Int32
 }
 
 func (p *slowPool) Publish(ctx context.Context, urls []string, evt nostr.Event) error {
-	p.published.Add(1)
+	if evt.Kind == core.KindMessage {
+		p.published.Add(1)
+	}
 	time.Sleep(time.Second)
 	return p.Pool.Publish(ctx, urls, evt)
 }
@@ -619,6 +622,146 @@ func TestConformanceServerCorrelation_ClosedSession(t *testing.T) {
 				stop()
 				if err := <-ended; err != nil {
 					t.Errorf("Run: %v", err)
+				}
+			})
+		})
+	}
+}
+
+// published returns the events by author that the relay at url has.
+func published(t *testing.T, pool relay.Pool, url string, author nostr.PubKey) []nostr.Event {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	events, err := pool.Subscribe(ctx, []string{url}, nostr.Filter{Authors: []nostr.PubKey{author}})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	watcher := &peer{events: events}
+	return watcher.receive(t)
+}
+
+// src/transport/nostr-server-transport.test.ts: "should publish a server announcement event when
+// isPublicServer is true", "should include all server metadata tags in announcement events" and "should
+// include only name tag when serverInfo is minimal and encryption disabled"
+func TestConformanceServer_Announcement(t *testing.T) {
+	tests := []struct {
+		name       string
+		info       core.ServerInfo
+		encryption core.EncryptionMode
+		want       nostr.Tags
+	}{
+		{
+			name: "all tags",
+			info: core.ServerInfo{Name: "Test Server", About: "A test server for CTXVM", Website: "http://localhost", Picture: "http://localhost/logo.png"},
+			want: nostr.Tags{
+				{"name", "Test Server"}, {"about", "A test server for CTXVM"}, {"website", "http://localhost"}, {"picture", "http://localhost/logo.png"},
+				{"support_encryption"}, {"support_encryption_ephemeral"},
+			},
+		},
+		{
+			name:       "only a name",
+			info:       core.ServerInfo{Name: "Minimal Server"},
+			encryption: core.EncryptionDisabled,
+			want:       nostr.Tags{{"name", "Minimal Server"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := memrelay.New()
+				opts := serverOptions(t, pool)
+				opts.Announced, opts.Info, opts.Encryption = true, tt.info, tt.encryption
+				_, serverKey := startServer(t, opts)
+
+				found := 0
+				for _, evt := range published(t, pool, testURLs[0], serverKey) {
+					if evt.Kind != core.KindServerAnnouncement {
+						continue
+					}
+					found++
+					if !reflect.DeepEqual(evt.Tags, tt.want) {
+						t.Errorf("the announcement has the tags %v, want %v", evt.Tags, tt.want)
+					}
+					var result mcp.InitializeResult
+					if err := json.Unmarshal([]byte(evt.Content), &result); err != nil {
+						t.Fatalf("parsing %s: %v", evt.Content, err)
+					}
+					if result.ServerInfo == nil || result.ServerInfo.Name != "test-server" || result.ProtocolVersion == "" {
+						t.Errorf("the announcement is %s, want the answer to initialize", evt.Content)
+					}
+				}
+				if found != 1 {
+					t.Errorf("the relay has %d announcements, want 1", found)
+				}
+			})
+		})
+	}
+}
+
+// src/transport/nostr-server-transport.test.ts: "should publish relay list metadata by default for public
+// servers", "should publish relay list metadata by default for private servers", "should publish profile
+// metadata when configured even if server is not announced", "should not publish relay list metadata when
+// publishRelayList is false" and "should publish discoverability metadata to bootstrap relays without
+// advertising them in kind 10002"
+//
+// src/transport/nostr-server/announcement-manager.test.ts: "skips publication when option is false"
+func TestConformanceServer_Metadata(t *testing.T) {
+	const (
+		bootstrap = "ws://bootstrap"
+
+		profile      = `0 [] {"about":"Publishes kind 0 without public announcements","lud16":"tips@example.com","name":"Private Profile Server"}`
+		relayList    = "10002 [[r ws://test]]"
+		announcement = "11316 []"
+		tools        = "11317 []"
+	)
+	withProfile := func(opts *ServerOptions) {
+		opts.Profile = map[string]any{
+			"name": "Private Profile Server", "about": "Publishes kind 0 without public announcements", "lud16": "tips@example.com",
+		}
+	}
+	tests := []struct {
+		name          string
+		change        func(*ServerOptions)
+		want          []string // kind and tags of each event on the server's relay, and the content of a profile
+		wantBootstrap []string // the same for the bootstrap relay
+	}{
+		{name: "announced", change: func(opts *ServerOptions) { opts.Announced = true }, want: []string{relayList, announcement, tools}},
+		{name: "not announced", change: func(*ServerOptions) {}, want: []string{relayList}},
+		{name: "profile", change: withProfile, want: []string{profile, relayList}},
+		{name: "empty profile", change: func(opts *ServerOptions) { opts.Profile = map[string]any{} }, want: []string{relayList}},
+		{name: "no relay list", change: func(opts *ServerOptions) { opts.Announced, opts.NoRelayList = true, true }, want: []string{announcement, tools}},
+		{
+			name: "bootstrap relay",
+			change: func(opts *ServerOptions) {
+				withProfile(opts)
+				opts.Announced, opts.Bootstrap = true, []string{bootstrap}
+			},
+			want:          []string{profile, relayList, announcement, tools},
+			wantBootstrap: []string{profile, relayList, announcement, tools},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := memrelay.New()
+				opts := serverOptions(t, pool)
+				tt.change(&opts)
+				_, serverKey := startServer(t, opts)
+
+				for url, want := range map[string][]string{testURLs[0]: tt.want, bootstrap: tt.wantBootstrap} {
+					var got []string
+					for _, evt := range published(t, pool, url, serverKey) {
+						text := fmt.Sprint(int(evt.Kind), " ", evt.Tags)
+						if evt.Kind == core.KindProfile {
+							text += " " + evt.Content
+						}
+						got = append(got, text)
+					}
+					slices.Sort(got) // the server publishes some of them at the same time
+					if !slices.Equal(got, want) {
+						t.Errorf("%s has %q, want %q", url, got, want)
+					}
 				}
 			})
 		})

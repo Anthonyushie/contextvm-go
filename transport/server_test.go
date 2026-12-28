@@ -377,8 +377,11 @@ func TestServerSameIDFromTwoClients(t *testing.T) {
 		})
 		_, serverKey := startServer(t, opts)
 
-		// Everything that the server publishes, whoever it is for.
-		published, err := pool.Subscribe(t.Context(), testURLs, nostr.Filter{Authors: []nostr.PubKey{serverKey}})
+		// Every message from the server, whoever it is for.
+		published, err := pool.Subscribe(t.Context(), testURLs, nostr.Filter{
+			Kinds:   []nostr.Kind{core.KindMessage},
+			Authors: []nostr.PubKey{serverKey},
+		})
 		if err != nil {
 			t.Fatalf("Subscribe: %v", err)
 		}
@@ -1827,6 +1830,39 @@ func TestServerAnnounces(t *testing.T) {
 			})
 		})
 	}
+}
+
+// metadataPool refuses every event that is not a message.
+type metadataPool struct{ relay.Pool }
+
+func (p metadataPool) Publish(ctx context.Context, urls []string, evt nostr.Event) error {
+	if evt.Kind != core.KindMessage {
+		return errors.New("refused")
+	}
+	return p.Pool.Publish(ctx, urls, evt)
+}
+
+// A relay that refuses the relay list and the profile does not stop the server.
+func TestServerMetadataFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := metadataPool{memrelay.New()}
+		opts := serverOptions(t, pool)
+		opts.Profile = map[string]any{"name": "My server"}
+		var logs strings.Builder
+		opts.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+		_, serverKey := startServer(t, opts)
+
+		client := newPeer(t, pool)
+		client.send(t, serverKey, toolCall(1, "echo", `{"message":"hi"}`))
+		if got := client.receiveOne(t).Content; got != toolResult(1, "hi") {
+			t.Errorf("received %q", got)
+		}
+		for _, want := range []string{"could not publish the relay list", "could not publish the profile", "refused"} {
+			if !strings.Contains(logs.String(), want) {
+				t.Errorf("the log does not say %q: %s", want, logs.String())
+			}
+		}
+	})
 }
 
 // Run leaves no goroutine behind, however its sessions ended. The other tests in

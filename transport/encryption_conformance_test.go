@@ -21,11 +21,13 @@ import (
 
 // Tests of encryption, ported from the TypeScript SDK. CONFORMANCE.md lists every case.
 
-// observe returns a function with the events that went over the relay since its last
+// observe returns a function with the messages that went over the relay since its last
 // call: those to the server, and those to anyone else.
 func observe(t *testing.T, pool relay.Pool, server nostr.PubKey) func() (toServer, toClient []nostr.Event) {
 	t.Helper()
-	all, err := pool.Subscribe(t.Context(), testURLs, nostr.Filter{})
+	all, err := pool.Subscribe(t.Context(), testURLs, nostr.Filter{
+		Kinds: []nostr.Kind{core.KindMessage, core.KindGiftWrap, core.KindEphemeralGiftWrap},
+	})
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -50,23 +51,26 @@ func PublishRelayList(ctx context.Context, key nostr.Keyer, pool relay.Pool, rel
 	return nil
 }
 
-// profile is the content of a kind 0 event.
-type profile struct {
-	Name    string `json:"name,omitempty"`
-	About   string `json:"about,omitempty"`
-	Picture string `json:"picture,omitempty"`
-	Website string `json:"website,omitempty"`
-}
-
 // PublishProfile gives the server with this key a profile, which Nostr apps show (CEP-23).
-// It replaces the whole profile that the key has, also the fields that info does not have.
+// It replaces the whole profile that the key has, also the fields that are missing here.
+//
+// extra holds more fields, for example "lud16" (a Lightning address), "nip05" and "banner".
+// It can be nil. The fields of info win over the same ones in extra.
 //
 // It goes to relays and to bootstrap, in the same way as the list of PublishRelayList.
-func PublishProfile(ctx context.Context, key nostr.Keyer, pool relay.Pool, relays, bootstrap []string, info core.ServerInfo) error {
-	if info == (core.ServerInfo{}) {
-		return errors.New("publishing the profile: info is empty")
+func PublishProfile(ctx context.Context, key nostr.Keyer, pool relay.Pool, relays, bootstrap []string, info core.ServerInfo, extra map[string]any) error {
+	profile := make(map[string]any)
+	maps.Copy(profile, extra)
+	fromInfo := map[string]string{"name": info.Name, "about": info.About, "picture": info.Picture, "website": info.Website}
+	for field, value := range fromInfo {
+		if value != "" {
+			profile[field] = value
+		}
 	}
-	content, err := json.Marshal(profile{Name: info.Name, About: info.About, Picture: info.Picture, Website: info.Website})
+	if len(profile) == 0 {
+		return errors.New("publishing the profile: info and extra are empty")
+	}
+	content, err := json.Marshal(profile)
 	if err != nil {
 		return fmt.Errorf("publishing the profile: %w", err)
 	}

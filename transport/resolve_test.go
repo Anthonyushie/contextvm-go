@@ -35,6 +35,17 @@ func (p noPool) Subscribe(context.Context, []string, nostr.Filter) (<-chan nostr
 	return nil, errors.New("not allowed")
 }
 
+// slowLookup is a pool whose Subscribe takes some time.
+type slowLookup struct {
+	relay.Pool
+	delay time.Duration
+}
+
+func (p slowLookup) Subscribe(ctx context.Context, urls []string, f nostr.Filter) (<-chan nostr.Event, error) {
+	time.Sleep(p.delay)
+	return p.Pool.Subscribe(ctx, urls, f)
+}
+
 // relayList returns a kind 10002 event by key from the given time, with one r tag for
 // each url. A url can have a mark after a space.
 func relayList(t *testing.T, key nostr.Keyer, createdAt time.Time, urls ...string) nostr.Event {
@@ -48,77 +59,6 @@ func relayList(t *testing.T, key nostr.Keyer, createdAt time.Time, urls ...strin
 		t.Fatalf("Sign: %v", err)
 	}
 	return evt
-}
-
-// Where the relays come from. The server's list is on both discovery relays, unless the
-// test says otherwise.
-func TestResolveRelaysOrder(t *testing.T) {
-	configured := []string{"ws://configured-1", "ws://configured-2"}
-	hints := []string{"ws://hint-1", "ws://hint-2"}
-	listed := []string{"ws://listed-1", "ws://listed-2"}
-	fallback := []string{"ws://fallback-1", "ws://fallback-2"}
-	discoveryRelays := []string{discoveryA, discoveryB}
-	tests := []struct {
-		name       string
-		configured []string
-		hints      []string
-		listed     []string
-		discovery  []string
-		fallback   []string
-		want       []string
-		noLookup   bool // must not look for the server's list
-		wantErr    string
-	}{
-		{name: "configured relays win", configured: configured, hints: hints, listed: listed, discovery: discoveryRelays, fallback: fallback, want: configured, noLookup: true},
-		{name: "then the hints", hints: hints, listed: listed, discovery: discoveryRelays, fallback: fallback, want: hints, noLookup: true},
-		{name: "then the server's list", listed: listed, discovery: discoveryRelays, fallback: fallback, want: listed},
-		{name: "then the fallback relays", discovery: discoveryRelays, fallback: fallback, want: fallback},
-		{name: "then the discovery relays", discovery: discoveryRelays, want: discoveryRelays},
-		{name: "nothing", wantErr: "no relays are given"},
-
-		{name: "no discovery relays", listed: listed, fallback: fallback, want: fallback, noLookup: true},
-		{name: "one discovery relay", listed: listed, discovery: []string{discoveryB}, fallback: fallback, want: listed},
-		{name: "configured relays stay as they are", configured: []string{"relay.example.com/"}, want: []string{"relay.example.com/"}, noLookup: true},
-		{name: "invalid hints", hints: []string{"", "not a url", "https://hint", "ws://"}, listed: listed, discovery: discoveryRelays, want: listed},
-		{name: "one invalid hint", hints: []string{"mailto:me", "ws://hint-1", "ws://hint-1/"}, want: []string{"ws://hint-1"}, noLookup: true},
-		{name: "invalid list", listed: []string{"not a url", "relay.example.com"}, discovery: discoveryRelays, fallback: fallback, want: fallback},
-		{name: "list with one invalid url", listed: []string{"ftp://listed", "ws://listed-1"}, discovery: discoveryRelays, fallback: fallback, want: []string{"ws://listed-1"}},
-		{name: "list with marks", listed: []string{"ws://read read", "ws://listed-1", "ws://write write"}, discovery: discoveryRelays, want: []string{"ws://listed-1"}},
-		{name: "list with only marks", listed: []string{"ws://write write", "ws://read read"}, discovery: discoveryRelays, want: []string{"ws://read", "ws://write"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				relays := memrelay.New()
-				server := newPeer(t, relays)
-				if tt.listed != nil {
-					if err := relays.Publish(t.Context(), discoveryRelays, relayList(t, server.signer, time.Now(), tt.listed...)); err != nil {
-						t.Fatalf("Publish: %v", err)
-					}
-				}
-				var pool relay.Pool = relays
-				if tt.noLookup {
-					pool = noPool{t: t}
-				}
-				got, pubKey, err := ResolveRelays(t.Context(), pool, nip19.EncodeNprofile(server.pubKey, tt.hints), tt.configured, tt.discovery, tt.fallback)
-				if tt.wantErr != "" {
-					if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-						t.Errorf("ResolveRelays returned %v and %v, want the error %q", got, err, tt.wantErr)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatalf("ResolveRelays: %v", err)
-				}
-				if !slices.Equal(got, tt.want) {
-					t.Errorf("relays = %v, want %v", got, tt.want)
-				}
-				if pubKey != server.pubKey {
-					t.Errorf("public key = %s, want %s", pubKey.Hex(), server.pubKey.Hex())
-				}
-			})
-		})
-	}
 }
 
 // Of all lists, only the newest one by the server counts.

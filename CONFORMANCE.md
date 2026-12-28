@@ -21,7 +21,7 @@ Each milestone section below gets a table with these columns.
 
 ## M1: client transport
 
-133 cases: 80 passing, 33 later, 20 skipped. File paths start in `src/`.
+133 cases: 93 passing, 17 later, 23 skipped. File paths start in `src/`.
 
 Exceptions:
 
@@ -30,6 +30,8 @@ Exceptions:
 3. TypeScript limits how many requests can wait and drops the oldest without an answer. Ours have no such limit: each one ends with an error response after `ClientOptions.Timeout`.
 4. TypeScript makes a random key when the private key is missing. `signer.New` returns an error, so a missing setting is noticed. `signer.Generate` makes a random key.
 5. TypeScript tries to publish forever while no relay answers. `ClientTransport` gives up after `ClientOptions.Timeout`, or when the response arrives without a confirmation from the relay.
+6. TypeScript keeps the first event with the server's tags, so a program can also read custom tags. `ServerInfo` returns only the tags that we know: name, about, website, picture and the capabilities.
+7. The TypeScript client chooses its relays when it connects. With us, a program calls `ResolveRelays` first and passes the result on. Without discovery relays, TypeScript asks six public relays that are built in. We only ever contact relays that the program names.
 
 | TypeScript file | Case | Status | Go test | Notes |
 | --- | --- | --- | --- | --- |
@@ -43,7 +45,7 @@ Exceptions:
 | `transport/base-nostr-transport.test.ts` | resolveSafeOversizedChunkSize binary search never touches the signer | later |  | CEP-22: oversized payloads |
 | `transport/nostr-client-transport.test.ts` | measures final published event size above logical JSON-RPC size | later |  | CEP-22: oversized payloads |
 | `transport/nostr-client-transport.test.ts` | derives a chunk size that fits within the published event threshold | later |  | CEP-22: oversized payloads |
-| `transport/nostr-client-transport.test.ts` | should connect and list tools in stateless mode | later |  | Stateless mode |
+| `transport/nostr-client-transport.test.ts` | should connect and list tools in stateless mode | passing | `TestConformanceStateless_FirstRequest` |  |
 | `transport/nostr-client-transport.test.ts` | should handle server restart and continue processing requests | passing | `TestConformanceClient_ServerRestart` |  |
 | `transport/nostr-client-transport.test.ts` | should expose minimal initialize event convenience accessors | later |  | CEP-35: reading the server's common tags |
 | `transport/nostr-client-transport.test.ts` | should drop correlated notifications (with e tag) when e is unknown | passing | `TestConformanceClient_Notifications` |  |
@@ -53,25 +55,25 @@ Exceptions:
 | `transport/nostr-client-transport.test.ts` | captures tools/list response envelope so consumers can access cap tags | later |  | CEP-8: price tags |
 | `transport/nostr-client-transport.test.ts` | keeps later tools/list cap tags out of the learned baseline event | later |  | CEP-8 and CEP-35 |
 | `transport/nostr-client-transport.test.ts` | preserves initialize baseline metadata after later tools/list responses | later |  | CEP-8 and CEP-35 |
-| `transport/nostr-client-transport.test.ts` | learns discovery tags from first stateless server response | later |  | CEP-35 and stateless mode |
-| `transport/nostr-client-transport.test.ts` | learns discovery tags from first stateless response with progress token | later |  | CEP-35 and stateless mode |
+| `transport/nostr-client-transport.test.ts` | learns discovery tags from first stateless server response | passing | `TestConformanceStateless_FirstRequest` | Without custom tags: exception 6. CEP-22 is not built |
+| `transport/nostr-client-transport.test.ts` | learns discovery tags from first stateless response with progress token | passing | `TestConformanceStateless_FirstRequest` |  |
 | `transport/nostr-client-transport.test.ts` | onmessageWithContext is an own instance property (regression: ES2018 field without initialiser is not an own property) | skip |  | About JavaScript class fields |
 | `transport/nostr-client-transport.test.ts` | accepts npub as serverPubkey input and normalizes it to hex | passing | `TestConformanceClient_ServerPubKey` | In `examples/client`: exception 1 |
 | `transport/nostr-client-transport.test.ts` | accepts nprofile as serverPubkey input and normalizes it to hex | passing | `TestConformanceClient_ServerPubKey` | In `examples/client`: exception 1 |
-| `transport/nostr-client-transport.test.ts` | stateless emulated initialize fires both onmessage and onmessageWithContext (regression: withClientPayments drops stateless init) | later |  | Stateless mode |
+| `transport/nostr-client-transport.test.ts` | stateless emulated initialize fires both onmessage and onmessageWithContext (regression: withClientPayments drops stateless init) | skip |  | TypeScript-internal: it has two callbacks for messages. `TestConformanceStateless_Handshake` covers the answer |
 | `transport/nostr-client-transport.test.ts` | throws a clear error for unsupported serverPubkey formats | passing | `TestConformanceClient_ServerPubKey` | In `examples/client`: exception 1 |
-| `transport/nostr-client-transport.test.ts` | uses nprofile relay hints when no operational relays are configured | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | getOperationalRelayUrls returns configured URLs before start and resolved hints after | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | getOperationalRelayUrls returns resolved URLs after resolution swaps the handler | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | uses bootstrap discovery relays by default when none are provided | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | explicit discovery relays override bootstrap discovery relays | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | stores configured fallback operational relays separately from discovery relays | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | allows omitting relayHandler when using discovery-based resolution | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | resolves relay-list metadata from discovery relays when no operational relays are configured | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | uses fallback operational relays when discovery does not resolve a usable relay list | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | prefers discovery relays over fallback relays when discovery resolves first | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | uses fallback relays when CEP-17 discovery returns no operational relays | later |  | M4, CEP-17: choosing relays |
-| `transport/nostr-client-transport.test.ts` | uses CEP-17 discovered relays even when fallback relays connect first | later |  | M4, CEP-17: choosing relays |
+| `transport/nostr-client-transport.test.ts` | uses nprofile relay hints when no operational relays are configured | passing | `TestConformanceRelays_Order` |  |
+| `transport/nostr-client-transport.test.ts` | getOperationalRelayUrls returns configured URLs before start and resolved hints after | passing | `TestConformanceRelays_Order` | The result of `ResolveRelays`: exception 7 |
+| `transport/nostr-client-transport.test.ts` | getOperationalRelayUrls returns resolved URLs after resolution swaps the handler | passing | `TestConformanceRelays_Order` | The result of `ResolveRelays`: exception 7 |
+| `transport/nostr-client-transport.test.ts` | uses bootstrap discovery relays by default when none are provided | skip |  | No default discovery relays: exception 7 |
+| `transport/nostr-client-transport.test.ts` | explicit discovery relays override bootstrap discovery relays | passing | `TestConformanceRelays_Order` |  |
+| `transport/nostr-client-transport.test.ts` | stores configured fallback operational relays separately from discovery relays | passing | `TestConformanceRelays_Order` |  |
+| `transport/nostr-client-transport.test.ts` | allows omitting relayHandler when using discovery-based resolution | skip |  | No default discovery relays: exception 7 |
+| `transport/nostr-client-transport.test.ts` | resolves relay-list metadata from discovery relays when no operational relays are configured | passing | `TestConformanceRelays_Order` |  |
+| `transport/nostr-client-transport.test.ts` | uses fallback operational relays when discovery does not resolve a usable relay list | passing | `TestConformanceRelays_Order` |  |
+| `transport/nostr-client-transport.test.ts` | prefers discovery relays over fallback relays when discovery resolves first | passing | `TestConformanceRelays_Order` |  |
+| `transport/nostr-client-transport.test.ts` | uses fallback relays when CEP-17 discovery returns no operational relays | passing | `TestConformanceRelays_Order` |  |
+| `transport/nostr-client-transport.test.ts` | uses CEP-17 discovered relays even when fallback relays connect first | passing | `TestConformanceRelays_Order` |  |
 | `transport/nostr-transport-deduplication.test.ts` | client: decrypts only once for duplicate gift-wrap deliveries | passing | `TestConformanceDeduplication_GiftWraps` |  |
 | `transport/nostr-transport-deduplication.test.ts` | client: decrypts ephemeral gift wrap kind as well | passing | `TestConformanceDeduplication_GiftWraps` |  |
 | `transport/nostr-transport-deduplication.test.ts` | client: drops duplicate plain inbound deliveries before dispatch | passing | `TestConformanceDeduplication_Client` |  |
@@ -169,7 +171,7 @@ Exceptions:
 
 ## M2: server
 
-109 cases: 42 passing, 28 later, 39 skipped. File paths start in `src/`. The server cases of `transport/base-nostr-transport.test.ts` and `transport/nostr-transport-deduplication.test.ts` are in the M1 table.
+109 cases: 51 passing, 19 later, 39 skipped. File paths start in `src/`. The server cases of `transport/base-nostr-transport.test.ts` and `transport/nostr-transport-deduplication.test.ts` are in the M1 table.
 
 Exceptions:
 
@@ -179,19 +181,19 @@ Exceptions:
 
 | TypeScript file | Case | Status | Go test | Notes |
 | --- | --- | --- | --- | --- |
-| `transport/nostr-server-transport.test.ts` | should publish a server announcement event when isPublicServer is true | later |  | M4, CEP-6: announcements |
-| `transport/nostr-server-transport.test.ts` | should include server PMI and cap tags in announcement and tools list events when payments are configured | later |  | M4 and M6: announcements, CEP-8 |
-| `transport/nostr-server-transport.test.ts` | should publish relay list metadata by default for public servers | later |  | M4, CEP-17: relay list |
-| `transport/nostr-server-transport.test.ts` | should publish relay list metadata by default for private servers | later |  | M4, CEP-17: relay list |
-| `transport/nostr-server-transport.test.ts` | should publish profile metadata when configured even if server is not announced | later |  | M4, CEP-23: profile |
-| `transport/nostr-server-transport.test.ts` | should not publish relay list metadata when publishRelayList is false | later |  | M4, CEP-17: relay list |
-| `transport/nostr-server-transport.test.ts` | should publish discoverability metadata to bootstrap relays without advertising them in kind 10002 | later |  | M4, CEP-6 and CEP-17 |
+| `transport/nostr-server-transport.test.ts` | should publish a server announcement event when isPublicServer is true | passing | `TestConformanceServer_Announcement` |  |
+| `transport/nostr-server-transport.test.ts` | should include server PMI and cap tags in announcement and tools list events when payments are configured | later |  | M6, CEP-8: price tags |
+| `transport/nostr-server-transport.test.ts` | should publish relay list metadata by default for public servers | passing | `TestConformanceServer_Metadata` |  |
+| `transport/nostr-server-transport.test.ts` | should publish relay list metadata by default for private servers | passing | `TestConformanceServer_Metadata` |  |
+| `transport/nostr-server-transport.test.ts` | should publish profile metadata when configured even if server is not announced | passing | `TestConformanceServer_Metadata` |  |
+| `transport/nostr-server-transport.test.ts` | should not publish relay list metadata when publishRelayList is false | passing | `TestConformanceServer_Metadata` |  |
+| `transport/nostr-server-transport.test.ts` | should publish discoverability metadata to bootstrap relays without advertising them in kind 10002 | passing | `TestConformanceServer_Metadata` |  |
 | `transport/nostr-server-transport.test.ts` | should allow connection for allowed public keys | passing | `TestConformanceServer_Allowed` |  |
 | `transport/nostr-server-transport.test.ts` | should allow connection for disallowed public keys | skip |  | `excludedCapabilities` is an option we do not offer: exception 3 |
 | `transport/nostr-server-transport.test.ts` | should return -32602 if client requests explicit_gating but server does not support it | later |  | M6, CEP-8: payment interaction |
 | `transport/nostr-server-transport.test.ts` | should allow call excluded capabilities for disallowed public keys | skip |  | `excludedCapabilities` is an option we do not offer: exception 3 |
-| `transport/nostr-server-transport.test.ts` | should include all server metadata tags in announcement events | later |  | M4, CEP-6: announcements |
-| `transport/nostr-server-transport.test.ts` | should include only name tag when serverInfo is minimal and encryption disabled | later |  | M4, CEP-6: announcements |
+| `transport/nostr-server-transport.test.ts` | should include all server metadata tags in announcement events | passing | `TestConformanceServer_Announcement` |  |
+| `transport/nostr-server-transport.test.ts` | should include only name tag when serverInfo is minimal and encryption disabled | passing | `TestConformanceServer_Announcement` |  |
 | `transport/nostr-server-transport.test.ts` | should store server initialize event after receiving it | later |  | CEP-35: reading the server's common tags |
 | `transport/nostr-server-transport.test.ts` | should inject client public key into _meta field when injectClientPubkey is enabled | skip |  | `injectClientPubkey` is an option we do not offer: a tool reads the client's key from `req.Session.ID()` |
 | `transport/nostr-server-transport.test.ts` | should preserve existing _meta when injecting client public key | skip |  | `injectClientPubkey` is an option we do not offer: a tool reads the client's key from `req.Session.ID()` |
@@ -204,7 +206,7 @@ Exceptions:
 | `transport/nostr-server-transport.test.ts` | should clean up dropped inbound request routes immediately when middleware does not forward | skip |  | `inboundMiddleware` is an option we do not offer: exception 3 |
 | `transport/nostr-server-transport.test.ts` | should include common tags in initialize response | passing | `TestConformanceServer_CommonTags` |  |
 | `transport/nostr-server-transport.test.ts` | should include support_encryption_ephemeral tag in initialize response when giftWrapMode is EPHEMERAL | passing | `TestConformanceServer_CommonTags` |  |
-| `transport/nostr-server-transport.test.ts` | should delete announcements per-kind without cross-kind accumulation | later |  | M4, CEP-6: deleting announcements |
+| `transport/nostr-server-transport.test.ts` | should delete announcements per-kind without cross-kind accumulation | passing | `TestConformanceAnnouncement_Delete` | In package `discovery` |
 | `transport/nostr-server-transport.test.ts` | should send correlated notifications (with e tag) via sendNotification() | passing | `TestConformanceServer_CorrelatedNotification` | With progress. Payment notifications: M6 |
 | `transport/nostr-server-transport.test.ts` | removes the client session after an open-stream probe timeout abort | later |  | CEP-41: open streams |
 | `transport/nostr-server-transport.test.ts` | flushes pending open-stream responses after probe-timeout session eviction | later |  | CEP-41: open streams |
@@ -317,6 +319,54 @@ Exceptions:
 | `transport/nostr-server-transport.inner-event-verification.test.ts` | accepts a decrypted inner event with a valid signature | passing | `TestConformanceInnerEvent_Signature` |  |
 
 ## M4: discovery
+
+37 cases: 20 passing, 16 later, 1 skipped. File paths start in `src/`. The cases about announcements, relay lists and profiles in `transport/nostr-server-transport.test.ts` are in the M2 table. Those about choosing relays and stateless mode in `transport/nostr-client-transport.test.ts` are in the M1 table.
+
+Exceptions:
+
+1. TypeScript also sends announcements, relay lists and profiles to six public bootstrap relays that are built in, unless it gets other ones or all relays of the server are local. We only use the bootstrap relays that the program names. They also get the deletion of the announcements, which TypeScript sends only to the server's own relays.
+2. When there is nothing to publish or it fails, TypeScript carries on, and at most logs that. `PublishRelayList` and `PublishProfile` return an error. `transport.Server` logs it and carries on.
+3. `Announcer.ExtraTags` go on every announcement. In TypeScript only price tags do, and other extra tags go on kind 11316 alone.
+
+| TypeScript file | Case | Status | Go test | Notes |
+| --- | --- | --- | --- | --- |
+| `transport/nostr-server/announcement-manager.test.ts` | does not append default bootstrap relays for local operational relays | passing | `TestConformanceRelayList_Relays` | We never have default bootstrap relays: exception 1 |
+| `transport/nostr-server/announcement-manager.test.ts` | keeps explicit bootstrap relays even for local operational relays | passing | `TestConformanceRelayList_Relays` |  |
+| `transport/nostr-server/announcement-manager.test.ts` | falls back to onPublishEvent for non-websocket relay targets | skip |  | TypeScript-internal: which of its two callbacks publishes the event |
+| `transport/nostr-server/announcement-manager.test.ts` | skips publication when option is false | passing | `TestConformanceServer_Metadata` | `ServerOptions.NoRelayList` |
+| `transport/nostr-server/announcement-manager.test.ts` | skips gracefully when announcement event has no relays configured | passing | `TestConformanceRelayList_Relays` | An error, and nothing is published: exception 2 |
+| `transport/nostr-server/announcement-manager.test.ts` | produces a valid kind:0 event | passing | `TestConformanceProfile_Content` |  |
+| `transport/nostr-server/announcement-manager.test.ts` | skips publication when profileMetadata is not configured | passing | `TestConformanceProfile_Content` | An error, and nothing is published: exception 2 |
+| `transport/nostr-server/announcement-manager.test.ts` | preserves all optional and custom fields through JSON serialization | passing | `TestConformanceProfile_Content` | The `extra` fields of `PublishProfile` |
+| `transport/nostr-server/announcement-manager.test.ts` | logs publication errors and does not throw | passing | `TestConformanceProfile_SignFailure` | Returned instead of logged: exception 2 |
+| `transport/nostr-server/announcement-manager.test.ts` | dispatches initialize request and subsequently publishes announcement events | passing | `TestConformanceAnnouncement_Content` |  |
+| `transport/nostr-server/announcement-manager.test.ts` | publishes SERVER_ANNOUNCEMENT_KIND with correct tags for initialize result | passing | `TestConformanceAnnouncement_ServerAnswers` |  |
+| `transport/nostr-server/announcement-manager.test.ts` | maps ListToolsResultSchema correctly to TOOLS_LIST_KIND | passing | `TestConformanceAnnouncement_ServerAnswers` |  |
+| `transport/nostr-server/announcement-manager.test.ts` | empty tools list is mapped and published successfully | passing | `TestConformanceAnnouncement_Content` |  |
+| `transport/nostr-server/announcement-manager.test.ts` | includes support_encryption_ephemeral tag when GiftWrapMode is EPHEMERAL | passing | `TestConformanceAnnouncement_Tags` |  |
+| `transport/nostr-server/announcement-manager.test.ts` | excludes support_encryption_ephemeral tag when GiftWrapMode is PERSISTENT | passing | `TestConformanceAnnouncement_Tags` |  |
+| `transport/nostr-server/announcement-manager.test.ts` | custom tags appear in announcement events | passing | `TestConformanceAnnouncement_Tags` | `Announcer.ExtraTags`: exception 3 |
+| `transport/nostr-server/announcement-manager.test.ts` | CEP-8 pricing tag attachment (setPricingTags) | passing | `TestConformanceAnnouncement_Tags` | `Announcer.ExtraTags`: exception 3 |
+| `transport/nostr-client/stateless-mode-handler.test.ts` | returns response with correct request id | passing | `TestConformanceStateless_Handshake` |  |
+| `transport/nostr-client/stateless-mode-handler.test.ts` | returns true for initialize request | passing | `TestConformanceStateless_Handshake` |  |
+| `transport/nostr-client/stateless-mode-handler.test.ts` | returns true for notifications/initialized | passing | `TestConformanceStateless_Handshake` |  |
+| `transport/nostr-client/stateless-mode-handler.test.ts` | returns false for other methods | passing | `TestConformanceStateless_Handshake` |  |
+| `transport/server-transport-common-schemas.test.ts` | injects schema hashes into opted-in tools and preserves existing metadata | later |  | CEP-15: common tool schemas, not in scope |
+| `transport/server-transport-common-schemas.test.ts` | returns the original result when opted-in tools already carry the matching schema hash | later |  | CEP-15: common tool schemas, not in scope |
+| `transport/server-transport-common-schemas.test.ts` | returns the original result when no configured tools match | later |  | CEP-15: common tool schemas, not in scope |
+| `transport/server-transport-common-schemas.test.ts` | creates NIP-73 i/k tags for opted-in common-schema tools only | later |  | CEP-15: common tool schemas, not in scope |
+| `transport/server-transport-common-schemas.test.ts` | reuses existing schemaHash metadata when producing announcement tags | later |  | CEP-15: common tool schemas, not in scope |
+| `transport/server-transport-common-schemas.test.ts` | appends deduplicated category tags after the common-schema tags | later |  | CEP-15: common tool schemas, not in scope |
+| `transport/server-transport-common-schemas.test.ts` | does not emit category tags when no opted-in common-schema tools are present | later |  | CEP-15: common tool schemas, not in scope |
+| `transport/server-transport-common-schemas.test.ts` | returns no tags when no common-schema tools are present | later |  | CEP-15: common tool schemas, not in scope |
+| `core/utils/common-schema.test.ts` | recursively removes title and description fields | later |  | CEP-15: common tool schemas, not in scope |
+| `core/utils/common-schema.test.ts` | recursively removes all documentation and vendor-extension fields | later |  | CEP-15: common tool schemas, not in scope |
+| `core/utils/common-schema.test.ts` | throws an error if an external $ref is encountered | later |  | CEP-15: common tool schemas, not in scope |
+| `core/utils/common-schema.test.ts` | preserves local $ref pointers | later |  | CEP-15: common tool schemas, not in scope |
+| `core/utils/common-schema.test.ts` | produces the same hash when only documentation text changes | later |  | CEP-15: common tool schemas, not in scope |
+| `core/utils/common-schema.test.ts` | changes when schema structure changes | later |  | CEP-15: common tool schemas, not in scope |
+| `core/utils/common-schema.test.ts` | changes when outputSchema presence changes | later |  | CEP-15: common tool schemas, not in scope |
+| `core/utils/common-schema.test.ts` | changes when tool name changes | later |  | CEP-15: common tool schemas, not in scope |
 
 ## M5: gateway, proxy, CLI and v0.1.0
 

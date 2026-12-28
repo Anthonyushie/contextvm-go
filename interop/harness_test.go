@@ -313,6 +313,8 @@ func startGoServer(t *testing.T, s settings, url string) goServer {
 		Encryption: s.mode,
 		GiftWrap:   s.wrap,
 		Logger:     slog.New(slog.NewTextHandler(t.Output(), nil)),
+
+		NoRelayList: true, // the relay would keep one for every test
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)

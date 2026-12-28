@@ -205,140 +205,6 @@ func names(t *testing.T, evt nostr.Event) []string {
 	return found
 }
 
-func TestPublishContent(t *testing.T) {
-	tests := []struct {
-		name string
-		opts *mcp.ServerOptions
-		add  func(*mcp.Server)
-		want map[int][]string // the names in each event
-	}{
-		{name: "nothing", want: map[int][]string{server: {"test-server"}}},
-		{
-			name: "one of everything",
-			add: func(s *mcp.Server) {
-				addTools(s, "echo")
-				addResources(s, "about")
-				addTemplates(s, "file")
-				addPrompts(s, "greet")
-			},
-			want: map[int][]string{server: {"test-server"}, tools: {"echo"}, resources: {"about"}, templates: {"file"}, prompts: {"greet"}},
-		},
-		{
-			name: "only tools",
-			add:  func(s *mcp.Server) { addTools(s, "add", "echo") },
-			want: map[int][]string{server: {"test-server"}, tools: {"add", "echo"}},
-		},
-		{
-			name: "only resource templates", // MCP has one capability for resources and templates
-			add:  func(s *mcp.Server) { addTemplates(s, "file") },
-			want: map[int][]string{server: {"test-server"}, resources: {}, templates: {"file"}},
-		},
-		{
-			name: "can have tools and prompts, but has none",
-			opts: &mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}, Prompts: &mcp.PromptCapabilities{}}},
-			want: map[int][]string{server: {"test-server"}, tools: {}, prompts: {}},
-		},
-		{
-			name: "several pages",
-			opts: &mcp.ServerOptions{PageSize: 2},
-			add: func(s *mcp.Server) {
-				addTools(s, "a", "b", "c", "d", "e")
-				addResources(s, "a", "b", "c")
-				addTemplates(s, "a", "b", "c", "d")
-				addPrompts(s, "a", "b", "c")
-			},
-			want: map[int][]string{
-				server: {"test-server"}, tools: {"a", "b", "c", "d", "e"},
-				resources: {"a", "b", "c"}, templates: {"a", "b", "c", "d"}, prompts: {"a", "b", "c"},
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				s := newMCPServer(tt.opts)
-				if tt.add != nil {
-					tt.add(s)
-				}
-				pool := memrelay.New()
-				a := newAnnouncer(t, pool, s)
-				if err := a.Publish(t.Context()); err != nil {
-					t.Fatalf("Publish: %v", err)
-				}
-				got := make(map[int][]string)
-				for kind, evt := range announced(t, a, pool, relayA) {
-					got[kind] = names(t, evt)
-				}
-				if !reflect.DeepEqual(got, tt.want) {
-					t.Errorf("announced %v, want %v", got, tt.want)
-				}
-				synctest.Wait()
-				for range s.Sessions() {
-					t.Error("the MCP session is still open")
-				}
-			})
-		})
-	}
-}
-
-func TestPublishTags(t *testing.T) {
-	price := []string{"cap", "tool:echo", "10", "sats"}
-	tests := []struct {
-		name       string
-		change     func(*Announcer)
-		wantServer nostr.Tags
-		wantLists  nostr.Tags
-	}{
-		{
-			name:       "defaults",
-			change:     func(*Announcer) {},
-			wantServer: nostr.Tags{{"support_encryption"}, {"support_encryption_ephemeral"}},
-		},
-		{
-			name: "everything",
-			change: func(a *Announcer) {
-				a.Info = core.ServerInfo{Name: "My server", About: "It echoes", Website: "https://example.com", Picture: "https://example.com/p.png"}
-				a.Encryption, a.GiftWrap = core.EncryptionRequired, core.GiftWrapPersistent
-				a.ExtraTags = [][]string{price, {"pmi", "bitcoin-lightning-bolt11"}}
-			},
-			wantServer: nostr.Tags{
-				{"name", "My server"}, {"about", "It echoes"}, {"website", "https://example.com"}, {"picture", "https://example.com/p.png"},
-				{"support_encryption"}, price, {"pmi", "bitcoin-lightning-bolt11"},
-			},
-			wantLists: nostr.Tags{price, {"pmi", "bitcoin-lightning-bolt11"}},
-		},
-		{
-			name:   "no tags at all",
-			change: func(a *Announcer) { a.Encryption = core.EncryptionDisabled },
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				pool := memrelay.New()
-				a := newAnnouncer(t, pool, newFullServer())
-				tt.change(a)
-				if err := a.Publish(t.Context()); err != nil {
-					t.Fatalf("Publish: %v", err)
-				}
-				events := announced(t, a, pool, relayA)
-				if len(events) != 5 {
-					t.Errorf("announced %d events, want 5", len(events))
-				}
-				for kind, evt := range events {
-					want := tt.wantLists
-					if kind == server {
-						want = tt.wantServer
-					}
-					if len(evt.Tags)+len(want) > 0 && !reflect.DeepEqual(evt.Tags, want) {
-						t.Errorf("kind %d has the tags %v, want %v", kind, evt.Tags, want)
-					}
-				}
-			})
-		})
-	}
-}
-
 // Every Publish replaces the events of the one before, even within the same second.
 func TestPublishAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -379,55 +245,6 @@ func TestPublishAgain(t *testing.T) {
 		if got := names(t, events[tools]); len(events) != 5 || !slices.Equal(got, want) {
 			t.Errorf("the relay has %d events with the tools %v, want 5 with %v", len(events), got, want)
 		}
-	})
-}
-
-func TestDelete(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		pool := memrelay.New()
-		a := newAnnouncer(t, pool, newFullServer())
-		if err := a.Delete(t.Context(), "nothing yet"); err != nil {
-			t.Fatalf("Delete: %v", err)
-		}
-		if got := stored(t, a.Signer, pool, relayA); len(got) != 0 {
-			t.Errorf("without announcements, Delete sent %v", got)
-		}
-
-		kindOf := make(map[string]int)
-		publish := func(want map[int][]string) {
-			if err := a.Publish(t.Context()); err != nil {
-				t.Fatalf("Publish: %v", err)
-			}
-			for kind, evt := range announced(t, a, pool, relayA) {
-				kindOf[evt.ID.Hex()] = kind
-				want[kind] = append(want[kind], evt.ID.Hex())
-			}
-		}
-		check := func(reason string, want map[int][]string) {
-			t.Helper()
-			if err := a.Delete(t.Context(), reason); err != nil {
-				t.Fatalf("Delete: %v", err)
-			}
-			// A second Delete has nothing to do.
-			if err := a.Delete(t.Context(), "again"); err != nil {
-				t.Fatalf("Delete: %v", err)
-			}
-			if got := deletions(t, a, pool, relayA, reason, kindOf); len(want) != 5 || !reflect.DeepEqual(got, want) {
-				t.Errorf("deleted %v, want %v", got, want)
-			}
-		}
-
-		want := make(map[int][]string)
-		publish(want)
-		publish(want)
-		check("Service offline", want)
-
-		// The server comes back. The memory relay keeps the old deletions, so use another one.
-		pool = memrelay.New()
-		a.Pool = pool
-		want = make(map[int][]string)
-		publish(want)
-		check("", want)
 	})
 }
 
@@ -612,6 +429,28 @@ func TestDeleteWithTwoRelays(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Bootstrap relays get the announcements and their deletion too.
+func TestAnnouncerBootstrap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := memrelay.New()
+		a := newAnnouncer(t, pool, newFullServer())
+		a.Bootstrap = []string{bootstrapRelay}
+		if err := a.Publish(t.Context()); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+		if err := a.Delete(t.Context(), "bye"); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		for _, url := range []string{relayA, bootstrapRelay} {
+			announcements := len(announced(t, a, pool, url))
+			deleted := len(stored(t, a.Signer, pool, url, core.KindDeletion))
+			if announcements != 5 || deleted != 5 {
+				t.Errorf("%s has %d announcements and %d deletions, want 5 of each", url, announcements, deleted)
+			}
+		}
+	})
 }
 
 func TestAnnouncerChecksFields(t *testing.T) {

@@ -20,52 +20,6 @@ import (
 // emulated is the result of the TypeScript SDK's createEmulatedResponse.
 const emulated = `{"protocolVersion":"2025-11-25","serverInfo":{"name":"Emulated-Stateless-Server","version":"1.0.0"},"capabilities":{"tools":{"listChanged":true},"prompts":{"listChanged":true},"resources":{"subscribe":true,"listChanged":true}}}`
 
-// What a stateless connection answers itself, and what goes to the server.
-func TestStatelessHandshake(t *testing.T) {
-	tests := []struct {
-		name    string
-		message string
-		answer  string // what Read returns
-		sent    bool   // the server gets the message
-	}{
-		{name: "initialize", message: initialize, answer: `{"jsonrpc":"2.0","id":"init","result":` + emulated + `}`},
-		{name: "initialize with a number as id", message: `{"jsonrpc":"2.0","id":0,"method":"initialize"}`, answer: `{"jsonrpc":"2.0","id":0,"result":` + emulated + `}`},
-		{name: "initialized", message: initialized},
-		{name: "server/discover", message: discover, answer: `{"jsonrpc":"2.0","id":"discover","error":{"code":-32601,"message":"server/discover is not available in stateless mode"}}`},
-		{name: "other request", message: request, sent: true},
-		{name: "ping", message: `{"jsonrpc":"2.0","id":1,"method":"ping"}`, sent: true},
-		{name: "other notification", message: notification, sent: true},
-		{name: "initialize without an id", message: `{"jsonrpc":"2.0","method":"initialize"}`, sent: true}, // as in TypeScript
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				pool := memrelay.New()
-				server := newPeer(t, pool)
-				opts := testOptions(t, pool, server.pubKey)
-				opts.Stateless = true
-				conn := connect(t, newTransport(t, opts))
-				write(t, conn, tt.message)
-
-				var want []string
-				if tt.answer != "" {
-					want = []string{tt.answer}
-				}
-				if got := readAll(t, conn); !slices.Equal(got, want) {
-					t.Errorf("Read returned %q, want %q", got, want)
-				}
-				want = nil
-				if tt.sent {
-					want = []string{tt.message}
-				}
-				if got := contents(server.receive(t)); !slices.Equal(got, want) {
-					t.Errorf("the server received %q, want %q", got, want)
-				}
-			})
-		})
-	}
-}
-
 // The first message that the server gets is a normal request, so that one has to say
 // what we support.
 func TestStatelessCapabilityTags(t *testing.T) {

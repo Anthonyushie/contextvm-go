@@ -68,6 +68,7 @@ func startRealServer(t *testing.T, url string) (*Server, nostr.PubKey) {
 	t.Helper()
 	pool := livePool{Pool: newNostrPool(t), live: make(chan struct{})}
 	opts := serverOptions(t, pool)
+	opts.NoRelayList = true // the relay would keep one for every test
 	opts.Relays = []string{url}
 	opts.Logger = slog.New(slog.NewTextHandler(t.Output(), nil))
 	opts.MCPServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {

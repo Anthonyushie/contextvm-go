@@ -12,6 +12,8 @@
 //     and then waits. It ends after the client's connection closed.
 //   - One goroutine (sendRefusals) sends the errors that the dispatcher answers by itself. It ends
 //     when Run's context ends.
+//   - One goroutine (publishMetadata) publishes the relay list and the profile. It ends when a relay
+//     has them, or when Run's context ends.
 //   - On an announced server, one goroutine (announce) publishes the announcements. It then waits
 //     until Run's context ends, deletes them, and ends.
 //
@@ -44,6 +46,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -101,6 +104,20 @@ type ServerOptions struct {
 	// allowed get an error instead of no answer.
 	Announced bool
 
+	// Run publishes Relays as the server's relay list (CEP-17), even if the server is not announced.
+	// Clients that know only the public key find the server with it. NoRelayList turns that off.
+	NoRelayList bool
+
+	// Bootstrap are relays where clients look for servers whose relays they do not know. They also get
+	// the relay list, the profile and the announcements, but the relay list does not name them, and the
+	// server receives nothing there.
+	Bootstrap []string
+
+	// Profile is what Nostr apps show about the server (CEP-23), for example "name", "about", "picture"
+	// and "lud16" (a Lightning address). Run publishes it, unless it is empty. It replaces the whole
+	// profile that the key has.
+	Profile map[string]any
+
 	MaxSessions int           // when full, the session unused for longest closes; default core.MaxSessions
 	IdleTimeout time.Duration // closes a session without messages and open requests; default core.IdleTimeout
 	Logger      *slog.Logger  // default slog.Default()
@@ -144,6 +161,8 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		return nil, errors.New("server: MCPServer or OnSession is required")
 	}
 	opts.Relays = slices.Clone(opts.Relays)
+	opts.Bootstrap = slices.Clone(opts.Bootstrap)
+	opts.Profile = maps.Clone(opts.Profile)
 	if opts.MaxSessions <= 0 {
 		opts.MaxSessions = core.MaxSessions
 	}
@@ -215,10 +234,29 @@ func (s *Server) serve(ctx context.Context) error {
 		return fmt.Errorf("running server: %w", err)
 	}
 	s.running.Go(func() { s.sendRefusals(ctx) })
+	s.running.Go(func() { s.publishMetadata(ctx) })
 	if s.opts.Announced {
 		s.running.Go(func() { s.announce(ctx) })
 	}
 	return s.dispatch(ctx, events)
+}
+
+// publishMetadata publishes the server's relay list and profile. They stay on the relays when the
+// server stops, because they are still true when it starts again.
+func (s *Server) publishMetadata(ctx context.Context) {
+	opts := s.opts
+	if !opts.NoRelayList {
+		err := discovery.PublishRelayList(ctx, opts.Signer, opts.Pool, opts.Relays, opts.Bootstrap)
+		if err != nil && ctx.Err() == nil {
+			opts.Logger.Error("could not publish the relay list", "error", err)
+		}
+	}
+	if len(opts.Profile) > 0 {
+		err := discovery.PublishProfile(ctx, opts.Signer, opts.Pool, opts.Relays, opts.Bootstrap, core.ServerInfo{}, opts.Profile)
+		if err != nil && ctx.Err() == nil {
+			opts.Logger.Error("could not publish the profile", "error", err)
+		}
+	}
 }
 
 // announce publishes what the server offers. When ctx ends, it deletes that again.
@@ -232,6 +270,7 @@ func (s *Server) announce(ctx context.Context) {
 		Signer:     s.opts.Signer,
 		Pool:       s.opts.Pool,
 		Relays:     s.opts.Relays,
+		Bootstrap:  s.opts.Bootstrap,
 		Server:     s.opts.MCPServer,
 		Info:       s.opts.Info,
 		Encryption: s.opts.Encryption,

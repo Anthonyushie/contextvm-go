@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,6 +30,10 @@ type Announcer struct {
 	Encryption core.EncryptionMode // what the server accepts; default core.EncryptionOptional
 	GiftWrap   core.GiftWrapMode   // what the server sends; default core.GiftWrapOptional
 	ExtraTags  [][]string          // added to every announcement, for example prices (CEP-8)
+
+	// Bootstrap are more relays that get the announcements, and their deletion. Clients look
+	// there for servers whose relays they do not know. It can be empty.
+	Bootstrap []string
 
 	mu        sync.Mutex
 	published map[int][]string // ids of the events to delete, by kind
@@ -251,7 +256,7 @@ func (a *Announcer) publish(ctx context.Context, next announcement) error {
 	}
 	// Remember it first: even if Publish fails, a relay may have the event.
 	a.remember(next.kind, evt.ID.Hex())
-	return a.Pool.Publish(ctx, a.Relays, evt)
+	return a.Pool.Publish(ctx, a.targets(), evt)
 }
 
 // deleteKind sends one deletion for all our events of kind.
@@ -283,20 +288,26 @@ func (a *Announcer) deleteKind(ctx context.Context, kind int, reason string) err
 // publishToEach is like Pool.Publish, but it does not return before every relay has
 // answered or ctx ends.
 func (a *Announcer) publishToEach(ctx context.Context, evt nostr.Event) error {
+	urls := a.targets()
 	results := make(chan error)
-	for _, url := range a.Relays {
+	for _, url := range urls {
 		go func() { results <- a.Pool.Publish(ctx, []string{url}, evt) }()
 	}
 	var errs []error
-	for range a.Relays {
+	for range urls {
 		if err := <-results; err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if len(errs) < len(a.Relays) {
+	if len(errs) < len(urls) {
 		return nil
 	}
 	return errors.Join(errs...)
+}
+
+// targets returns every relay that gets our events.
+func (a *Announcer) targets() []string {
+	return slices.Concat(a.Relays, a.Bootstrap)
 }
 
 // nextTime returns the time for a new event of kind. Relays keep only the newest event,

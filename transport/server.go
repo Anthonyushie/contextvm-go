@@ -85,6 +85,11 @@ type ServerOptions struct {
 	Relays    []string
 	MCPServer *mcp.Server // serves the clients when OnSession is nil, and is what Announced announces
 
+	// Upstream tells Announced what to announce when MCPServer is nil, because OnSession serves the
+	// clients. It leads to a new session with the MCP server. Run calls it once, and closes the session
+	// when it has what it needs. If the transport starts a process, that has to end when ctx ends.
+	Upstream func(ctx context.Context) mcp.Transport
+
 	// OnSession is an optional hook (the gateway uses it). It is called once per new client, in its own
 	// goroutine, with a Transport whose Connect returns that client's connection. An error closes the
 	// connection. ctx ends when the connection closes, and OnSession must then return.
@@ -99,9 +104,9 @@ type ServerOptions struct {
 	GiftWrap   core.GiftWrapMode   // default core.GiftWrapOptional
 	Allowed    []nostr.PubKey      // empty means everyone
 
-	// Announced makes this a public server. Run publishes what MCPServer offers (CEP-6), and deletes
-	// that again before it returns, so Signer and Pool have to work until then. Clients that are not
-	// allowed get an error instead of no answer.
+	// Announced makes this a public server. Run publishes what MCPServer or Upstream offers (CEP-6),
+	// and deletes that again before it returns, so Signer and Pool have to work until then. Clients that
+	// are not allowed get an error instead of no answer.
 	Announced bool
 
 	// Run publishes Relays as the server's relay list (CEP-17), even if the server is not announced.
@@ -262,8 +267,8 @@ func (s *Server) publishMetadata(ctx context.Context) {
 // announce publishes what the server offers. When ctx ends, it deletes that again.
 func (s *Server) announce(ctx context.Context) {
 	log := s.opts.Logger
-	if s.opts.MCPServer == nil {
-		log.Warn("the server is not announced, because MCPServer is missing")
+	if s.opts.MCPServer == nil && s.opts.Upstream == nil {
+		log.Warn("the server is not announced, because MCPServer and Upstream are missing")
 		return
 	}
 	announcer := &discovery.Announcer{
@@ -272,6 +277,7 @@ func (s *Server) announce(ctx context.Context) {
 		Relays:     s.opts.Relays,
 		Bootstrap:  s.opts.Bootstrap,
 		Server:     s.opts.MCPServer,
+		Upstream:   s.opts.Upstream,
 		Info:       s.opts.Info,
 		Encryption: s.opts.Encryption,
 		GiftWrap:   s.opts.GiftWrap,

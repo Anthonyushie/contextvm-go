@@ -431,6 +431,42 @@ func TestDeleteWithTwoRelays(t *testing.T) {
 	}
 }
 
+// The MCP server can also be behind a transport.
+func TestPublishUpstream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := memrelay.New()
+		upstream := newFullServer()
+		calls := 0
+		a := newAnnouncer(t, pool, nil)
+		a.Upstream = func(ctx context.Context) mcp.Transport {
+			calls++
+			clientSide, serverSide := mcp.NewInMemoryTransports()
+			if _, err := upstream.Connect(ctx, serverSide, nil); err != nil {
+				t.Errorf("Connect: %v", err)
+			}
+			return clientSide
+		}
+		if err := a.Publish(t.Context()); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+		got := make(map[int][]string)
+		for kind, evt := range announced(t, a, pool, relayA) {
+			got[kind] = names(t, evt)
+		}
+		want := map[int][]string{server: {"test-server"}, tools: {"echo"}, resources: {"about"}, templates: {"file"}, prompts: {"greet"}}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("announced %v, want %v", got, want)
+		}
+		synctest.Wait()
+		for range upstream.Sessions() {
+			t.Error("the MCP session is still open")
+		}
+		if calls != 1 {
+			t.Errorf("Publish called Upstream %d times, want once", calls)
+		}
+	})
+}
+
 // Bootstrap relays get the announcements and their deletion too.
 func TestAnnouncerBootstrap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

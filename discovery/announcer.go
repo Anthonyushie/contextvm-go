@@ -19,8 +19,8 @@ import (
 )
 
 // Announcer publishes what an MCP server offers, so that clients can find it on
-// the relays (CEP-6). Signer, Pool, Relays and Server are required. Do not change
-// the fields after the first call.
+// the relays (CEP-6). Signer, Pool, Relays, and either Server or Upstream are required.
+// Do not change the fields after the first call.
 type Announcer struct {
 	Signer     nostr.Keyer // the server's key
 	Pool       relay.Pool
@@ -30,6 +30,11 @@ type Announcer struct {
 	Encryption core.EncryptionMode // what the server accepts; default core.EncryptionOptional
 	GiftWrap   core.GiftWrapMode   // what the server sends; default core.GiftWrapOptional
 	ExtraTags  [][]string          // added to every announcement, for example prices (CEP-8)
+
+	// Upstream leads to an MCP server that is not in this program. It is used when Server is nil.
+	// Publish calls it once, and closes the connection when it has what it needs. If the transport
+	// starts a process, that has to end when ctx ends.
+	Upstream func(ctx context.Context) mcp.Transport
 
 	// Bootstrap are more relays that get the announcements, and their deletion. Clients look
 	// there for servers whose relays they do not know. It can be empty.
@@ -111,7 +116,7 @@ func (a *Announcer) check() error {
 		return errors.New("Pool is missing")
 	case len(a.Relays) == 0:
 		return errors.New("Relays is empty")
-	case a.Server == nil:
+	case a.Server == nil && a.Upstream == nil:
 		return errors.New("Server is missing")
 	}
 	return nil
@@ -120,12 +125,18 @@ func (a *Announcer) check() error {
 // describe asks the server what it offers. It returns what it could read, even if
 // there is an error.
 func (a *Announcer) describe(ctx context.Context) ([]announcement, error) {
-	clientSide, serverSide := mcp.NewInMemoryTransports()
-	serverSession, err := a.Server.Connect(ctx, serverSide, nil)
-	if err != nil {
-		return nil, fmt.Errorf("connecting to the MCP server: %w", err)
+	var toServer mcp.Transport
+	if a.Server != nil {
+		clientSide, serverSide := mcp.NewInMemoryTransports()
+		serverSession, err := a.Server.Connect(ctx, serverSide, nil)
+		if err != nil {
+			return nil, fmt.Errorf("connecting to the MCP server: %w", err)
+		}
+		defer serverSession.Close()
+		toServer = clientSide
+	} else {
+		toServer = a.Upstream(ctx)
 	}
-	defer serverSession.Close()
 
 	client := mcp.NewClient(
 		&mcp.Implementation{Name: "contextvm-go-announcer", Version: "1.0.0"},
@@ -133,7 +144,7 @@ func (a *Announcer) describe(ctx context.Context) ([]announcement, error) {
 	)
 	// Without a version, the client would use one without initialize, which the
 	// TypeScript SDK does not know.
-	session, err := client.Connect(ctx, clientSide, &mcp.ClientSessionOptions{ProtocolVersion: core.StatelessProtocolVersion})
+	session, err := client.Connect(ctx, toServer, &mcp.ClientSessionOptions{ProtocolVersion: core.StatelessProtocolVersion})
 	if err != nil {
 		return nil, fmt.Errorf("connecting to the MCP server: %w", err)
 	}

@@ -72,6 +72,7 @@ const (
 // Default limits.
 const (
 	MaxSessions        = 1000             // client sessions a server keeps
+	GatewayMaxSessions = 50               // processes a gateway runs, one for each client session
 	IdleTimeout        = 15 * time.Minute // before a server closes an unused session
 	Timeout            = 30 * time.Second // network operations
 	ShutdownTimeout    = 5 * time.Second  // for a stopping server's sessions to end

@@ -1727,7 +1727,7 @@ func TestServerAnnounces(t *testing.T) {
 	}{
 		{name: "announced", want: announcement, wantLog: "server is announced"},
 		{name: "not announced", private: true},
-		{name: "nothing to announce", onSession: true, wantLog: "MCPServer is missing"},
+		{name: "nothing to announce", onSession: true, wantLog: "MCPServer and Upstream are missing"},
 		{name: "the relay answers late", up: time.Hour, want: announcement, wantLog: "server is announced"},
 		{name: "the relay never answers", up: never, waits: 4 * time.Second, wantLog: "could not delete the announcements"},
 	}

@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"fiatjaf.com/nostr"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -147,6 +149,72 @@ func testServeOverRelay(t *testing.T, clientMode core.EncryptionMode) {
 			t.Errorf("serve: %v", err)
 		}
 	})
+}
+
+// With -announce, the relay gets the server and its tools, and the request to delete them
+// when the server stops.
+func TestServeAnnounces(t *testing.T) {
+	for _, announce := range []bool{true, false} {
+		t.Run("announce "+strconv.FormatBool(announce), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				keys := signer.Generate()
+				author, err := nostr.PubKeyFromHex(keys.PubKeyHex)
+				if err != nil {
+					t.Fatalf("PubKeyFromHex: %v", err)
+				}
+				cfg := testConfig
+				cfg.key = keys.SecretHex
+				cfg.announce = announce
+				pool := memrelay.New()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- serve(ctx, cfg, pool, io.Discard) }()
+				synctest.Wait()
+
+				server := stored(t, pool, author, core.KindServerAnnouncement)
+				tools := stored(t, pool, author, core.KindToolsList)
+				if announce {
+					if len(server) != 1 || !strings.Contains(server[0], `"name":"Test server"`) {
+						t.Errorf("the relay has the announcements %q, want one of Test server", server)
+					}
+					if len(tools) != 1 || !strings.Contains(tools[0], `"name":"echo"`) || !strings.Contains(tools[0], `"name":"add"`) {
+						t.Errorf("the relay has the tool lists %q, want one with echo and add", tools)
+					}
+				} else if len(server) != 0 || len(tools) != 0 {
+					t.Errorf("the relay has %q and %q, want nothing", server, tools)
+				}
+
+				cancel()
+				if err := <-done; err != nil {
+					t.Errorf("serve: %v", err)
+				}
+				if deletions := stored(t, pool, author, core.KindDeletion); (len(deletions) > 0) != announce {
+					t.Errorf("stopping sent %d deletions, want some only with -announce", len(deletions))
+				}
+			})
+		})
+	}
+}
+
+// stored returns the contents of the events by author of the given kind that the relay has.
+func stored(t *testing.T, pool *memrelay.Pool, author nostr.PubKey, kind nostr.Kind) []string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	events, err := pool.Subscribe(ctx, []string{testConfig.relay}, nostr.Filter{Kinds: []nostr.Kind{kind}, Authors: []nostr.PubKey{author}})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	var contents []string
+	for {
+		select {
+		case evt := <-events:
+			contents = append(contents, evt.Content)
+		case <-time.After(time.Second):
+			return contents
+		}
+	}
 }
 
 func TestServeChecksConfig(t *testing.T) {

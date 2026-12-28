@@ -8,6 +8,11 @@
 //
 // It accepts encrypted and plaintext requests, and answers each in the same way.
 //
+// With -announce it is a public server: the relay lists what it offers until you stop it
+// with Ctrl+C. This finds it:
+//
+//	npx -y cvmi@0.4.1 discover --relays ws://localhost:3334
+//
 // With -stdio it serves the same things over stdin and stdout instead, like any
 // local MCP server. It then needs no relay and no key.
 package main
@@ -36,11 +41,12 @@ const aboutURI = "example://about"
 
 // config holds the flags.
 type config struct {
-	relay string
-	key   string
-	name  string
-	about string
-	stdio bool
+	relay    string
+	key      string
+	name     string
+	about    string
+	announce bool
+	stdio    bool
 }
 
 func main() {
@@ -51,6 +57,7 @@ func main() {
 	flag.StringVar(&cfg.key, "key", "", "the server's secret `key`: hex, nsec or bunker url (env CVM_SERVER_SK)")
 	flag.StringVar(&cfg.name, "name", "contextvm-go example server", "the server's `name`")
 	flag.StringVar(&cfg.about, "about", "An example MCP server written in Go", "`text` that describes the server")
+	flag.BoolVar(&cfg.announce, "announce", false, "make the server public: announce it on the relay")
 	flag.BoolVar(&cfg.stdio, "stdio", false, "serve over stdin and stdout instead of a relay")
 	flag.Parse()
 	setFromEnv(&cfg.relay, "CVM_RELAY")
@@ -114,6 +121,7 @@ func serve(ctx context.Context, cfg config, pool relay.Pool, out io.Writer) erro
 		MCPServer:  newServer(cfg),
 		Info:       transport.ServerInfo{Name: cfg.name, About: cfg.about},
 		Encryption: core.EncryptionOptional,
+		Announced:  cfg.announce,
 	})
 	if err != nil {
 		return err

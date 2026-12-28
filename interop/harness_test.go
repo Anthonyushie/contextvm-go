@@ -258,12 +258,18 @@ func (p livePool) Subscribe(ctx context.Context, urls []string, filter nostr.Fil
 	return events, err
 }
 
-// startGoServer runs our server with a new key in this process until the test
-// ends. It has the tools that ts/client.mjs calls: echo and add. It returns its
-// public key, once it can receive requests, a channel that gets the name of the
-// client for every call of echo, and the pool, which shows what the server sent and
-// received.
-func startGoServer(t *testing.T, s settings) (nostr.PubKey, <-chan string, *recordingPool) {
+// goServer is our server, as startGoServer started it.
+type goServer struct {
+	key     nostr.Keyer
+	pubKey  nostr.PubKey
+	callers <-chan string  // gets the name of the client for every call of echo
+	wire    *recordingPool // shows what the server sent and received
+}
+
+// startGoServer runs our server with a new key on the relay at url. It runs in this
+// process until the test ends, and has the tools that ts/client.mjs calls: echo and
+// add. startGoServer returns once the server can receive requests.
+func startGoServer(t *testing.T, s settings, url string) goServer {
 	t.Helper()
 	requireRelay(t)
 	key, err := signer.New(t.Context(), signer.Generate().SecretHex, nil)
@@ -301,7 +307,7 @@ func startGoServer(t *testing.T, s settings) (nostr.PubKey, <-chan string, *reco
 	server, err := transport.NewServer(transport.ServerOptions{
 		Signer:     key,
 		Pool:       pool,
-		Relays:     []string{relayURL},
+		Relays:     []string{url},
 		MCPServer:  mcpServer,
 		Info:       transport.ServerInfo{Name: "go-interop-server"},
 		Encryption: s.mode,
@@ -331,23 +337,24 @@ func startGoServer(t *testing.T, s settings) (nostr.PubKey, <-chan string, *reco
 	case <-time.After(readyTimeout):
 		t.Fatalf("the server was not ready within %v", readyTimeout)
 	}
-	return pubKey, callers, recorder
+	return goServer{key: key, pubKey: pubKey, callers: callers, wire: recorder}
 }
 
 // tsClientResult is what ts/client.mjs prints.
 type tsClientResult struct {
-	Tools []string `json:"tools"`
-	Echo  string   `json:"echo"`
-	Add   string   `json:"add"`
+	Tools  []string `json:"tools"`
+	Echo   string   `json:"echo"`
+	Add    string   `json:"add"`
+	Relays []string `json:"relays"` // that it reached the server through
 }
 
-// runTSClient runs ts/client.mjs with a new key against server. Each env entry has
-// the form "CVM_STATELESS=1" and overrides the defaults.
-func runTSClient(t *testing.T, server nostr.PubKey, s settings, env ...string) tsClientResult {
+// runTSClient runs ts/client.mjs with a new key against server, an npub or a hex public
+// key. Each env entry has the form "CVM_STATELESS=1" and overrides the defaults.
+func runTSClient(t *testing.T, server string, s settings, env ...string) tsClientResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), clientTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", "ts/client.mjs", server.Hex())
+	cmd := exec.CommandContext(ctx, "node", "ts/client.mjs", server)
 	cmd.Env = append(os.Environ(),
 		"CVM_CLIENT_SK="+signer.Generate().SecretHex,
 		"CVM_RELAY="+relayURL,

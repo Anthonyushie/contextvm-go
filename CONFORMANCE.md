@@ -1,5 +1,23 @@
 # Conformance
 
+## Summary
+
+<!-- Written by: go run ./internal/cmd/conformance-report -w -->
+
+| Milestone                          | Cases | Passing | Skipped | Later | To port |
+| ---------------------------------- | ----: | ------: | ------: | ----: | ------: |
+| M1: client transport               |   133 |      93 |      23 |    17 |       0 |
+| M2: server                         |   109 |      51 |      39 |    19 |       0 |
+| M3: encryption                     |    14 |      14 |       0 |     0 |       0 |
+| M4: discovery                      |    37 |      20 |       1 |    16 |       0 |
+| M5: gateway, proxy, CLI and v0.1.0 |    18 |      17 |       1 |     0 |       0 |
+| M6: CEP-8 payments                 |     0 |       0 |       0 |     0 |       0 |
+| Total                              |   311 |     195 |      64 |    52 |       0 |
+
+<!-- End of the summary -->
+
+"To port" counts the cases with the status `port`. After a change in a table, run `go run ./internal/cmd/conformance-report -w`. It updates the numbers and lists the TypeScript test files that this file does not mention yet. A test fails while the numbers are wrong.
+
 ## Reference
 
 - SDK: [ContextVM/sdk](https://github.com/ContextVM/sdk), package `@contextvm/sdk` 0.14.5
@@ -21,7 +39,7 @@ Each milestone section below gets a table with these columns.
 
 ## M1: client transport
 
-133 cases: 93 passing, 17 later, 23 skipped. File paths start in `src/`.
+File paths start in `src/`.
 
 Exceptions:
 
@@ -172,7 +190,7 @@ Exceptions:
 
 ## M2: server
 
-109 cases: 51 passing, 19 later, 39 skipped. File paths start in `src/`. The server cases of `transport/base-nostr-transport.test.ts` and `transport/nostr-transport-deduplication.test.ts` are in the M1 table.
+File paths start in `src/`. The server cases of `transport/base-nostr-transport.test.ts` and `transport/nostr-transport-deduplication.test.ts` are in the M1 table.
 
 Exceptions:
 
@@ -294,7 +312,7 @@ Exceptions:
 
 ## M3: encryption
 
-14 cases: 14 passing. File paths start in `src/`. The encryption cases of `transport/nostr-transport-deduplication.test.ts` are in the M1 table. Those of `transport/nostr-server-transport.test.ts`, `transport/nostr-server-transport.dedup-response.test.ts` and `transport/capability-negotiator.test.ts` are in the M2 table.
+File paths start in `src/`. The encryption cases of `transport/nostr-transport-deduplication.test.ts` are in the M1 table. Those of `transport/nostr-server-transport.test.ts`, `transport/nostr-server-transport.dedup-response.test.ts` and `transport/capability-negotiator.test.ts` are in the M2 table.
 
 Exceptions:
 
@@ -321,7 +339,7 @@ Exceptions:
 
 ## M4: discovery
 
-37 cases: 20 passing, 16 later, 1 skipped. File paths start in `src/`. The cases about announcements, relay lists and profiles in `transport/nostr-server-transport.test.ts` are in the M2 table. Those about choosing relays and stateless mode in `transport/nostr-client-transport.test.ts` are in the M1 table.
+File paths start in `src/`. The cases about announcements, relay lists and profiles in `transport/nostr-server-transport.test.ts` are in the M2 table. Those about choosing relays and stateless mode in `transport/nostr-client-transport.test.ts` are in the M1 table.
 
 Exceptions:
 
@@ -370,5 +388,34 @@ Exceptions:
 | `core/utils/common-schema.test.ts` | changes when tool name changes | later |  | CEP-15: common tool schemas, not in scope |
 
 ## M5: gateway, proxy, CLI and v0.1.0
+
+File paths start in `src/`. The payment cases of the gateway and the proxy are in files of their own, which belong to M6.
+
+Exceptions:
+
+1. In TypeScript, all clients share one MCP server, unless the program passes `createMcpClientTransport`. Our `Gateway` always gives each client a process of its own. At most 50 of them run at the same time (`core.GatewayMaxSessions`), where TypeScript allows 1,000.
+2. An announced `Gateway` starts one more process to see what the MCP server offers, and stops it when it has the answers. In TypeScript, a gateway with one transport for each client only announces something if the program passes `announcementMcpTransport`. That one runs until the gateway stops, also when the server is not announced.
+3. TypeScript asks the MCP server for all four lists and announces the ones that it gets. We only ask for the lists that the server declares in its capabilities, as MCP expects of a client.
+
+| TypeScript file | Case | Status | Go test | Notes |
+| --- | --- | --- | --- | --- |
+| `gateway/gateway.test.ts` | should connect to gateway and initialize | passing | `TestConformanceGateway_Session` | `Gateway.Run` blocks, so there is no `isActive` |
+| `gateway/gateway.test.ts` | should list tools through gateway | passing | `TestConformanceGateway_Session` |  |
+| `gateway/gateway-per-client.test.ts` | should create a distinct MCP transport per client pubkey | passing | `TestConformanceGateway_ProcessPerClient` |  |
+| `gateway/gateway-per-client.test.ts` | should close per-client MCP transport when Nostr session is evicted | passing | `TestConformanceGateway_Eviction` |  |
+| `gateway/gateway-per-client.test.ts` | should recreate transport on client re-initialization | passing | `TestConformanceGateway_Reconnect` | Without the wait of one second, thanks to the nonce: exception 8 of M1 |
+| `gateway/gateway-concurrency.test.ts` | should handle concurrent client connections | passing | `TestConformanceGateway_ConcurrentClients` | Each client has its own process: exception 1 |
+| `gateway/gateway-concurrency.test.ts` | should handle concurrent tool calls and properly correlate requests and responses | passing | `TestConformanceGateway_ConcurrentClients` | Each client has its own process: exception 1 |
+| `gateway/gateway-dispatch.test.ts` | forwards a request to the MCP server exactly once | passing | `TestConformanceGateway_Dispatch` |  |
+| `gateway/gateway-announcement.test.ts` | should publish announcement events when announcementMcpTransport is provided | passing | `TestConformanceGateway_Announcement` | Only the lists that the server declares: exception 3 |
+| `gateway/gateway-announcement.test.ts` | should not publish announcement events without announcementMcpTransport in per-client mode | skip |  | Our gateway can always ask the MCP server: exception 2 |
+| `gateway/gateway-announcement.test.ts` | should start and close the dedicated announcement transport during gateway lifecycle | passing | `TestConformanceGateway_Announcement` | Only for an announced server, and it stops earlier: exception 2 |
+| `proxy/proxy-gateway-e2e.test.ts` | should connect through proxy to gateway and initialize | passing | `TestConformanceProxy_Gateway` |  |
+| `proxy/proxy-gateway-e2e.test.ts` | should list tools through proxy-gateway chain | passing | `TestConformanceProxy_Gateway` |  |
+| `proxy/proxy-gateway-e2e.test.ts` | should call tool through proxy-gateway chain | passing | `TestConformanceProxy_Gateway` |  |
+| `proxy/proxy-gateway-e2e.test.ts` | should list resources through proxy-gateway chain | passing | `TestConformanceProxy_Gateway` |  |
+| `proxy/proxy-gateway-e2e.test.ts` | should read resource through proxy-gateway chain | passing | `TestConformanceProxy_Gateway` |  |
+| `proxy/proxy-gateway-e2e.test.ts` | should handle multiple concurrent requests through proxy-gateway chain | passing | `TestConformanceProxy_Gateway` |  |
+| `proxy/proxy-gateway-e2e.test.ts` | should handle error cases through proxy-gateway chain | passing | `TestConformanceProxy_Gateway` |  |
 
 ## M6: CEP-8 payments

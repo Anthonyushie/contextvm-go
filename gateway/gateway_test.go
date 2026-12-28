@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,9 +38,10 @@ var testURLs = []string{"ws://test"}
 
 // Environment variables that turn the test binary into the MCP server behind the gateway.
 const (
-	envServer = "GATEWAY_TEST_SERVER" // "tools", or "silent" for a server that never reads its stdin
-	envDir    = "GATEWAY_TEST_DIR"    // where each server keeps a file while it runs
-	envStop   = "GATEWAY_TEST_STOP"   // how long the server takes to end after its stdin closed
+	envServer  = "GATEWAY_TEST_SERVER"  // "tools", or "silent" for a server that never reads its stdin
+	envDir     = "GATEWAY_TEST_DIR"     // where each server keeps a file while it runs
+	envStarted = "GATEWAY_TEST_STARTED" // where each server leaves a file when it starts
+	envStop    = "GATEWAY_TEST_STOP"    // how long the server takes to end after its stdin closed
 )
 
 func TestMain(m *testing.M) {
@@ -58,6 +60,13 @@ func TestMain(m *testing.M) {
 func runTestServer() error {
 	file := filepath.Join(os.Getenv(envDir), strconv.Itoa(os.Getpid()))
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		return err
+	}
+	mark, err := os.CreateTemp(os.Getenv(envStarted), "") // not named after the pid, which can be used again
+	if err != nil {
+		return err
+	}
+	if err := mark.Close(); err != nil {
 		return err
 	}
 	if os.Getenv(envServer) == "silent" {
@@ -97,6 +106,11 @@ func runTestServer() error {
 		}
 		return answer.Action, nil
 	})
+	var counted atomic.Int32
+	addTool(server, "count", func(*mcp.CallToolRequest) (string, error) {
+		return strconv.Itoa(int(counted.Add(1))), nil
+	})
+	addDemo(server)
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
@@ -108,6 +122,28 @@ func addTool(server *mcp.Server, name string, answer func(*mcp.CallToolRequest) 
 	mcp.AddTool(server, &mcp.Tool{Name: name}, func(_ context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		text, err := answer(req)
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, err
+	})
+}
+
+// addDemo adds what the TypeScript SDK's src/__mocks__/mock-mcp-server.ts offers, and a prompt.
+func addDemo(server *mcp.Server) {
+	type numbers struct {
+		A float64 `json:"a"`
+		B float64 `json:"b"`
+	}
+	add := &mcp.Tool{Name: "add", Title: "Addition Tool", Description: "Add two numbers"}
+	mcp.AddTool(server, add, func(_ context.Context, _ *mcp.CallToolRequest, in numbers) (*mcp.CallToolResult, any, error) {
+		text := strconv.FormatFloat(in.A+in.B, 'g', -1, 64)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
+	})
+	greeting := &mcp.ResourceTemplate{Name: "greeting", Title: "Greeting Resource", Description: "Dynamic greeting generator", URITemplate: "greeting://{name}"}
+	server.AddResourceTemplate(greeting, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		uri := req.Params.URI
+		text := "Hello, " + strings.TrimPrefix(uri, "greeting://") + "!"
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: uri, Text: text}}}, nil
+	})
+	server.AddPrompt(&mcp.Prompt{Name: "greet"}, func(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return &mcp.GetPromptResult{}, nil
 	})
 }
 
@@ -156,17 +192,21 @@ func (b *logBuffer) String() string {
 
 // running is a gateway that a test started.
 type running struct {
-	pool   *serverPool
-	pubKey nostr.PubKey
-	dir    string // has one file for each test server that runs
-	logs   *logBuffer
-	stop   func() error // ends Run and returns its error
+	pool    *serverPool
+	pubKey  nostr.PubKey
+	dir     string // has one file for each test server that runs
+	started string // directory with one file for each test server that ever started
+	logs    *logBuffer
+	stop    func() error // ends Run and returns its error
 }
 
 // start runs g until the test ends or stop is called. Without a Command, the test server is behind it.
 func start(t *testing.T, g Gateway) running {
 	t.Helper()
-	r := running{pool: &serverPool{Pool: memrelay.New(), ready: make(chan struct{})}, dir: t.TempDir(), logs: &logBuffer{}}
+	r := running{
+		pool: &serverPool{Pool: memrelay.New(), ready: make(chan struct{})},
+		dir:  t.TempDir(), started: t.TempDir(), logs: &logBuffer{},
+	}
 	key, err := signer.New(t.Context(), signer.Generate().SecretHex, nil)
 	if err != nil {
 		t.Fatalf("signer.New: %v", err)
@@ -178,10 +218,9 @@ func start(t *testing.T, g Gateway) running {
 		// Without the variables in Env, the test binary would run all these tests again, and start more
 		// and more of itself. With this argument, it runs none.
 		g.Command = []string{os.Args[0], "-test.run=^$"}
-		g.Env = slices.Concat([]string{envServer + "=tools", envStop + "=0s", envDir + "=" + r.dir}, g.Env)
+		g.Env = slices.Concat([]string{envServer + "=tools", envStop + "=0s", envDir + "=" + r.dir, envStarted + "=" + r.started}, g.Env)
 	}
 	g.Server.Signer, g.Server.Pool, g.Server.Relays = key, r.pool, testURLs
-	g.Server.Encryption = core.EncryptionDisabled
 	g.Server.Logger = slog.New(slog.NewTextHandler(r.logs, nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -204,28 +243,44 @@ func start(t *testing.T, g Gateway) running {
 	return r
 }
 
-// newClient returns a transport for a new client of the gateway.
-func (r running) newClient(t *testing.T, stateless bool) *transport.ClientTransport {
+// clientOptions returns the options for a new client of the gateway.
+func (r running) clientOptions(t *testing.T) transport.ClientOptions {
 	t.Helper()
 	key, err := signer.New(t.Context(), signer.Generate().SecretHex, nil)
 	if err != nil {
 		t.Fatalf("signer.New: %v", err)
 	}
-	client, err := transport.NewClientTransport(transport.ClientOptions{
-		Signer: key, Pool: r.pool.Pool, Relays: testURLs, ServerPubKey: r.pubKey,
-		Encryption: core.EncryptionDisabled, Stateless: stateless, Timeout: 15 * time.Second,
-	})
+	return transport.ClientOptions{Signer: key, Pool: r.pool.Pool, Relays: testURLs, ServerPubKey: r.pubKey, Timeout: 15 * time.Second}
+}
+
+// newClient returns a transport for a new client of the gateway. It uses plaintext, so that
+// r.pool.messages counts the answers.
+func (r running) newClient(t *testing.T, stateless bool) *transport.ClientTransport {
+	t.Helper()
+	opts := r.clientOptions(t)
+	opts.Encryption, opts.Stateless = core.EncryptionDisabled, stateless
+	return newTransport(t, opts)
+}
+
+func newTransport(t *testing.T, opts transport.ClientOptions) *transport.ClientTransport {
+	t.Helper()
+	client, err := transport.NewClientTransport(opts)
 	if err != nil {
 		t.Fatalf("NewClientTransport: %v", err)
 	}
 	return client
 }
 
-// connect opens an MCP session with the gateway. An empty version means the newest one.
+// connect opens an MCP session for a new client. An empty version means the newest one.
 func (r running) connect(t *testing.T, stateless bool, version string) *mcp.ClientSession {
 	t.Helper()
+	return openSession(t, r.newClient(t, stateless), version)
+}
+
+func openSession(t *testing.T, toServer mcp.Transport, version string) *mcp.ClientSession {
+	t.Helper()
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
-	session, err := client.Connect(t.Context(), r.newClient(t, stateless), &mcp.ClientSessionOptions{ProtocolVersion: version})
+	session, err := client.Connect(t.Context(), toServer, &mcp.ClientSessionOptions{ProtocolVersion: version})
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -245,18 +300,44 @@ func call(t *testing.T, session *mcp.ClientSession, tool string, args map[string
 	return result.Content[0].(*mcp.TextContent).Text
 }
 
+// countFiles returns how many test servers left a file in dir, which is r.dir or r.started.
+func countFiles(t *testing.T, dir string) int {
+	t.Helper()
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	return len(files)
+}
+
+// announcements waits until the relay has the gateway's events of these kinds, and returns their contents.
+func (r running) announcements(t *testing.T, kinds ...nostr.Kind) map[nostr.Kind]string {
+	t.Helper()
+	events, err := r.pool.Pool.Subscribe(t.Context(), testURLs, nostr.Filter{Authors: []nostr.PubKey{r.pubKey}, Kinds: kinds})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	contents := make(map[nostr.Kind]string)
+	timeout := time.After(15 * time.Second)
+	for len(contents) < len(kinds) {
+		select {
+		case evt := <-events:
+			contents[evt.Kind] = evt.Content
+		case <-timeout:
+			t.Fatalf("the relay only has the announcements %v, want the kinds %v", contents, kinds)
+		}
+	}
+	return contents
+}
+
 // checkStopped checks that the gateway stops, and that every test server ended by itself.
 func (r running) checkStopped(t *testing.T) {
 	t.Helper()
 	if err := r.stop(); err != nil {
 		t.Errorf("Run: %v", err)
 	}
-	files, err := os.ReadDir(r.dir)
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
-	}
-	if len(files) != 0 {
-		t.Errorf("%d MCP servers did not end by themselves", len(files))
+	if left := countFiles(t, r.dir); left != 0 {
+		t.Errorf("%d MCP servers did not end by themselves", left)
 	}
 }
 
@@ -316,20 +397,9 @@ func TestExampleServer(t *testing.T) {
 		core.KindServerAnnouncement: `"name":"` + name + `"`, core.KindToolsList: `"name":"echo"`,
 		core.KindResourcesList: `"name":"about"`, core.KindPromptsList: `"name":"greet"`,
 	}
-	events, err := r.pool.Pool.Subscribe(t.Context(), testURLs, nostr.Filter{Authors: []nostr.PubKey{r.pubKey}})
-	if err != nil {
-		t.Fatalf("Subscribe: %v", err)
-	}
-	timeout := time.After(15 * time.Second)
-	for len(want) > 0 {
-		select {
-		case evt := <-events:
-			if text, ok := want[evt.Kind]; ok && !strings.Contains(evt.Content, text) {
-				t.Errorf("kind %d has %s, want %s in it", evt.Kind, evt.Content, text)
-			}
-			delete(want, evt.Kind)
-		case <-timeout:
-			t.Fatalf("the relay does not have the announcements %v", want)
+	for kind, content := range r.announcements(t, slices.Collect(maps.Keys(want))...) {
+		if !strings.Contains(content, want[kind]) {
+			t.Errorf("kind %d has %s, want %s in it", kind, content, want[kind])
 		}
 	}
 	if err := r.stop(); err != nil {
@@ -495,10 +565,11 @@ func TestSilentServer(t *testing.T) {
 				t.Fatalf("Write: %v", err)
 			}
 			for begin := time.Now(); ; time.Sleep(20 * time.Millisecond) { // until the server runs
-				if files, err := os.ReadDir(r.dir); err != nil || time.Since(begin) > 10*time.Second {
-					t.Fatalf("the MCP server did not start: %v", err)
-				} else if len(files) > 0 {
+				if countFiles(t, r.dir) > 0 {
 					break
+				}
+				if time.Since(begin) > 10*time.Second {
+					t.Fatal("the MCP server did not start")
 				}
 			}
 

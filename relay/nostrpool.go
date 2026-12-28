@@ -282,6 +282,9 @@ func (p *NostrPool) keepConnection(url string, c *connection) {
 			p.log.Warn("notice from relay", "relay", url, "notice", notice)
 		},
 	})
+	// If the pool closes while we connect, the HTTP client can still finish the connection. It then
+	// keeps the connection for later, unless we tell it that there is no later.
+	defer p.client.CloseIdleConnections()
 	// Closing also stops a goroutine that NewRelay starts.
 	defer relay.Close()
 

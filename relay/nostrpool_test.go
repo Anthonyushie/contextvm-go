@@ -1,8 +1,19 @@
 package relay
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"fiatjaf.com/nostr"
+
+	"github.com/Anthonyushie/contextvm-go/core"
 )
 
 func TestCleanURLs(t *testing.T) {
@@ -34,4 +45,35 @@ func TestCleanURLs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A pool that closes while it connects leaves no connection behind, even if the connection is made
+// only after that.
+func TestClose_WhileConnecting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer server.Close()
+		p := NewNostrPool()
+		p.client = &http.Client{Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				time.Sleep(time.Second)
+				return client, nil
+			},
+		}}
+		published := make(chan error, 1)
+		go func() {
+			to, _ := newInbox()
+			published <- p.Publish(t.Context(), []string{"ws://relay.test"}, newTestEvent(t, core.KindMessage, nostr.Now(), to, "hello"))
+		}()
+		synctest.Wait() // until the pool connects
+		p.Close()
+		if err := <-published; !errors.Is(err, errClosed) {
+			t.Errorf("Publish returned %v, want errClosed", err)
+		}
+
+		server.SetReadDeadline(time.Now().Add(time.Minute))
+		if _, err := server.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Errorf("reading from the connection returned %v, want io.EOF, because the pool closed it", err)
+		}
+	})
 }

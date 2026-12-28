@@ -66,10 +66,10 @@ func FromEnv(ctx context.Context, name string, pool *nostr.Pool) (nostr.Keyer, e
 
 // Keys is one key pair in all its text forms. SecretHex and Nsec are secret.
 type Keys struct {
-	SecretHex string
-	Nsec      string
-	PubKeyHex string
-	Npub      string
+	SecretHex string // the secret key as 64 hex characters
+	Nsec      string // the secret key as an nsec
+	PubKeyHex string // the public key as 64 hex characters
+	Npub      string // the public key as an npub
 }
 
 // Generate returns a new random key pair.

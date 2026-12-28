@@ -41,7 +41,12 @@ func ServerInfoTags(name, about, website, picture string) [][]string {
 }
 
 // ServerInfo describes a server to its clients. Empty fields are not sent.
-type ServerInfo struct{ Name, About, Website, Picture string }
+type ServerInfo struct {
+	Name    string // what the server is called
+	About   string // what it does, in a sentence or two
+	Website string // url of a page about it
+	Picture string // url of an image for it
+}
 
 // LearnServerInfo reads what a server says about itself from an event's tags.
 func LearnServerInfo(tags [][]string) ServerInfo {

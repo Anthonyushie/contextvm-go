@@ -40,10 +40,10 @@ var (
 // ClientOptions configures a ClientTransport. Signer, Pool, Relays and
 // ServerPubKey are required.
 type ClientOptions struct {
-	Signer       nostr.Keyer
-	Pool         relay.Pool
-	Relays       []string
-	ServerPubKey nostr.PubKey
+	Signer       nostr.Keyer         // the client's key; the server knows the client by its public key
+	Pool         relay.Pool          // connects to the relays; it stays open when the connection closes
+	Relays       []string            // urls to reach the server through; ResolveRelays can find them
+	ServerPubKey nostr.PubKey        // the server; messages from anyone else are ignored
 	Encryption   core.EncryptionMode // unless disabled, everything we send is encrypted; default core.EncryptionOptional
 	GiftWrap     core.GiftWrapMode   // default core.GiftWrapOptional
 	Timeout      time.Duration       // how long to try to send a message, and then to wait for its response; default core.Timeout

@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// The numbers in CONFORMANCE.md are right.
+// The numbers in CONFORMANCE.md and README.md are right.
 func TestSummaryIsUpToDate(t *testing.T) {
 	text, err := readFile("../../../CONFORMANCE.md")
 	if err != nil {
@@ -18,12 +18,13 @@ func TestSummaryIsUpToDate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("countCases: %v", err)
 	}
-	updated, err := replaceSummary(text, formatSummary(milestones))
-	if err != nil {
-		t.Fatalf("replaceSummary: %v", err)
-	}
-	if updated != text {
-		t.Error("the summary is out of date; run: go run ./internal/cmd/conformance-report -w")
+	for _, name := range []string{"CONFORMANCE.md", "README.md"} {
+		var out strings.Builder
+		if err := updateSummary("../../../"+name, formatSummary(milestones), false, &out); err != nil {
+			t.Errorf("updateSummary: %v", err)
+		} else if !strings.Contains(out.String(), "is up to date") {
+			t.Errorf("the summary in %s is out of date; run: go run ./internal/cmd/conformance-report -w", name)
+		}
 	}
 }
 
@@ -80,9 +81,11 @@ func TestReplaceSummaryNeedsBothLines(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	dir := t.TempDir()
-	file, sdk := filepath.Join(dir, "CONFORMANCE.md"), filepath.Join(dir, "src")
+	file, readme, sdk := filepath.Join(dir, "CONFORMANCE.md"), filepath.Join(dir, "README.md"), filepath.Join(dir, "src")
+	exampleReadme := "# Hello\n\n" + summaryStart + summaryEnd + "\nThe rest\n"
 	for name, text := range map[string]string{
 		file:                                   strings.ReplaceAll(example, "\n", "\r\n"), // as Git can write it on Windows
+		readme:                                 exampleReadme,
 		filepath.Join(sdk, "a.test.ts"):        "",
 		filepath.Join(sdk, "a.ts"):             "",
 		filepath.Join(sdk, "b", "b.test.ts"):   "",
@@ -99,33 +102,53 @@ func TestRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replaceSummary: %v", err)
 	}
+	updatedReadme, err := replaceSummary(exampleReadme, exampleSummary)
+	if err != nil {
+		t.Fatalf("replaceSummary: %v", err)
+	}
+	upToDate := exampleSummary + "\nThe summary in " + file + " is up to date.\nThe summary in " + readme + " is up to date.\n"
 	list := "\n1 of the 3 test files in " + sdk + " are not mentioned yet:\n  b/new.test.ts\n"
 
 	steps := []struct {
-		name     string
-		args     []string
-		wantOut  string
-		wantFile string
-		wantErr  string
+		name       string
+		args       []string
+		wantOut    string
+		wantFile   string
+		wantReadme string
+		wantErr    string
 	}{
-		{name: "out of date", wantOut: exampleSummary + "\nThe summary in " + file + " is out of date. Run this again with -w.\n" + list, wantFile: example},
-		{name: "write", args: []string{"-w"}, wantOut: exampleSummary + "\nUpdated the summary in " + file + ".\n" + list, wantFile: updated},
-		{name: "up to date", wantOut: exampleSummary + "\nThe summary in " + file + " is up to date.\n" + list, wantFile: updated},
-		{name: "no TypeScript SDK", args: []string{"-sdk", filepath.Join(dir, "missing")}, wantOut: exampleSummary + "\nThe summary in " + file + " is up to date.\n", wantFile: updated, wantErr: "looking for TypeScript tests"},
-		{name: "no file", args: []string{"-file", filepath.Join(dir, "missing.md")}, wantFile: updated, wantErr: "missing.md"},
-		{name: "extra argument", args: []string{"extra"}, wantFile: updated, wantErr: `unknown argument "extra"`},
+		{
+			name: "out of date",
+			wantOut: exampleSummary + "\nThe summary in " + file + " is out of date. Run this again with -w.\n" +
+				"The summary in " + readme + " is out of date. Run this again with -w.\n" + list,
+			wantFile: example, wantReadme: exampleReadme,
+		},
+		{
+			name: "write", args: []string{"-w"},
+			wantOut:  exampleSummary + "\nUpdated the summary in " + file + ".\nUpdated the summary in " + readme + ".\n" + list,
+			wantFile: updated, wantReadme: updatedReadme,
+		},
+		{name: "up to date", wantOut: upToDate + list, wantFile: updated, wantReadme: updatedReadme},
+		{
+			name: "no TypeScript SDK", args: []string{"-sdk", filepath.Join(dir, "missing")},
+			wantOut: upToDate, wantFile: updated, wantReadme: updatedReadme, wantErr: "looking for TypeScript tests",
+		},
+		{name: "no file", args: []string{"-file", filepath.Join(dir, "missing.md")}, wantFile: updated, wantReadme: updatedReadme, wantErr: "missing.md"},
+		{name: "extra argument", args: []string{"extra"}, wantFile: updated, wantReadme: updatedReadme, wantErr: `unknown argument "extra"`},
 	}
 	for _, step := range steps {
 		var out strings.Builder
-		err := run(append([]string{"-file", file, "-sdk", sdk}, step.args...), &out)
+		err := run(append([]string{"-file", file, "-readme", readme, "-sdk", sdk}, step.args...), &out)
 		if step.wantErr == "" && err != nil || step.wantErr != "" && (err == nil || !strings.Contains(err.Error(), step.wantErr)) {
 			t.Errorf("%s: run returned %v, want %q", step.name, err, step.wantErr)
 		}
 		if out.String() != step.wantOut {
 			t.Errorf("%s: the output is\n%s\nwant\n%s", step.name, out.String(), step.wantOut)
 		}
-		if got, err := readFile(file); err != nil || got != step.wantFile {
-			t.Errorf("%s: the file has\n%s\n(%v), want\n%s", step.name, got, err, step.wantFile)
+		for name, want := range map[string]string{file: step.wantFile, readme: step.wantReadme} {
+			if got, err := readFile(name); err != nil || got != want {
+				t.Errorf("%s: %s has\n%s\n(%v), want\n%s", step.name, name, got, err, want)
+			}
 		}
 	}
 }

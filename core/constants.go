@@ -19,33 +19,33 @@ const (
 
 // Nostr tag names.
 const (
-	TagPubKey     = "p"
-	TagEvent      = "e"
-	TagRelay      = "r"
+	TagPubKey     = "p"     // public key of the recipient
+	TagEvent      = "e"     // id of the request event that this answers, or of an event to delete
+	TagRelay      = "r"     // url in a relay list (CEP-17)
 	TagCapability = "cap"   // pricing (CEP-8)
 	TagNonce      = "nonce" // random text that makes an event unique; not in the ContextVM spec
 
-	TagName    = "name"
-	TagWebsite = "website"
-	TagPicture = "picture"
-	TagAbout   = "about"
+	TagName    = "name"    // what a server is called
+	TagWebsite = "website" // url of a page about a server
+	TagPicture = "picture" // url of an image for a server
+	TagAbout   = "about"   // what a server does
 
-	TagSupportEncryption          = "support_encryption"
-	TagSupportEncryptionEphemeral = "support_encryption_ephemeral"
-	TagSupportOversizedTransfer   = "support_oversized_transfer"
-	TagSupportOpenStream          = "support_open_stream"
+	TagSupportEncryption          = "support_encryption"           // the sender reads gift wraps (CEP-4)
+	TagSupportEncryptionEphemeral = "support_encryption_ephemeral" // it also reads the ephemeral kind (CEP-19)
+	TagSupportOversizedTransfer   = "support_oversized_transfer"   // it can put split messages together (CEP-22)
+	TagSupportOpenStream          = "support_open_stream"          // it can stream (CEP-41)
 
-	TagPaymentInteraction = "payment_interaction"
-	TagPMI                = "pmi" // payment method identifier
+	TagPaymentInteraction = "payment_interaction" // how a client wants to be asked for payments (CEP-8)
+	TagPMI                = "pmi"                 // payment method identifier (CEP-8)
 )
 
 // MCP methods that the transports handle themselves.
 const (
-	MethodInitialize  = "initialize"
-	MethodInitialized = "notifications/initialized"
-	MethodDiscover    = "server/discover"
-	MethodCancelled   = "notifications/cancelled"
-	MethodProgress    = "notifications/progress"
+	MethodInitialize  = "initialize"                // starts a session
+	MethodInitialized = "notifications/initialized" // ends the handshake
+	MethodDiscover    = "server/discover"           // asks what the server supports, since MCP 2026-07-28
+	MethodCancelled   = "notifications/cancelled"   // the sender no longer wants an answer
+	MethodProgress    = "notifications/progress"    // says how far a request is
 )
 
 // StatelessProtocolVersion is the MCP version of a session that skips the
@@ -84,10 +84,9 @@ const (
 	MaxWaitingEvents   = 1000             // events that wait to be handled; more are dropped unread
 )
 
-// After a lost connection, a relay sends the events of the last ResumeWindow again.
-// DedupWindow says how long we recognize them. It is longer, because clocks differ and
-// a message is a little older than its gift wrap.
+// After a lost connection, a relay sends its latest events again. DedupWindow is longer than
+// ResumeWindow, because clocks differ and a message is a little older than its gift wrap.
 const (
-	ResumeWindow = 30 * time.Minute
-	DedupWindow  = 35 * time.Minute
+	ResumeWindow = 30 * time.Minute // how old the events can be that a relay sends again
+	DedupWindow  = 35 * time.Minute // how long we recognize them, and drop them
 )

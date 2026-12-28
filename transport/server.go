@@ -82,9 +82,9 @@ type ServerInfo = core.ServerInfo
 // ServerOptions configures a Server. Signer, Pool, Relays, and either MCPServer
 // or OnSession are required.
 type ServerOptions struct {
-	Signer    nostr.Keyer
-	Pool      relay.Pool
-	Relays    []string
+	Signer    nostr.Keyer // the server's key; clients know the server by its public key
+	Pool      relay.Pool  // connects to the relays; it stays open when Run returns
+	Relays    []string    // urls of the relays to listen on and answer through
 	MCPServer *mcp.Server // serves the clients when OnSession is nil, and is what Announced announces
 
 	// Upstream tells Announced what to announce when MCPServer is nil, because OnSession serves the
@@ -101,7 +101,7 @@ type ServerOptions struct {
 	// handshake. A client that sends initialize again gets a new session, and a new call.
 	OnSession func(ctx context.Context, client nostr.PubKey, t mcp.Transport, stateless bool) error
 
-	Info       ServerInfo
+	Info       ServerInfo          // sent with the first message to each client, and announced
 	Encryption core.EncryptionMode // which messages we accept; default core.EncryptionOptional
 	GiftWrap   core.GiftWrapMode   // default core.GiftWrapOptional
 	Allowed    []nostr.PubKey      // empty means everyone

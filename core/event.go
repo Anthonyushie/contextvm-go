@@ -5,10 +5,10 @@ import "time"
 // EventTemplate is an unsigned Nostr event. Signing it adds the public key, the
 // id and the signature.
 type EventTemplate struct {
-	Kind      int
-	CreatedAt int64 // Unix time in seconds
-	Tags      [][]string
-	Content   string
+	Kind      int        // one of the Kind constants
+	CreatedAt int64      // Unix time in seconds
+	Tags      [][]string // each tag starts with its name
+	Content   string     // for a message, the JSON-RPC text
 }
 
 // NewMessageTemplate returns an unsigned KindMessage event, created now and

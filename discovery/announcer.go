@@ -22,11 +22,11 @@ import (
 // the relays (CEP-6). Signer, Pool, Relays, and either Server or Upstream are required.
 // Do not change the fields after the first call.
 type Announcer struct {
-	Signer     nostr.Keyer // the server's key
-	Pool       relay.Pool
-	Relays     []string
-	Server     *mcp.Server
-	Info       core.ServerInfo
+	Signer     nostr.Keyer         // the server's key
+	Pool       relay.Pool          // connects to the relays
+	Relays     []string            // urls of the relays that the server uses
+	Server     *mcp.Server         // what to announce
+	Info       core.ServerInfo     // describes the server in its announcement
 	Encryption core.EncryptionMode // what the server accepts; default core.EncryptionOptional
 	GiftWrap   core.GiftWrapMode   // what the server sends; default core.GiftWrapOptional
 	ExtraTags  [][]string          // added to every announcement, for example prices (CEP-8)

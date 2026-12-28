@@ -4,7 +4,7 @@
 //
 //	go run ./internal/cmd/conformance-report
 //
-// With -w, it also writes the numbers to the summary in CONFORMANCE.md.
+// With -w, it also writes the numbers to the summaries in CONFORMANCE.md and README.md.
 package main
 
 import (
@@ -18,7 +18,7 @@ import (
 	"strings"
 )
 
-// The summary in CONFORMANCE.md is between these two lines.
+// The summary is between these two lines, in CONFORMANCE.md and in README.md.
 const (
 	summaryStart = "<!-- Written by: go run ./internal/cmd/conformance-report -w -->\n"
 	summaryEnd   = "<!-- End of the summary -->\n"
@@ -34,8 +34,9 @@ func main() {
 func run(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("conformance-report", flag.ContinueOnError)
 	file := flags.String("file", "CONFORMANCE.md", "the file with the tables")
+	readme := flags.String("readme", "README.md", "another file with the summary")
 	sdk := flags.String("sdk", "../contextvm-ts-sdk/src", "the source folder of the TypeScript SDK")
-	write := flags.Bool("w", false, "write the numbers to the summary in the file")
+	write := flags.Bool("w", false, "write the numbers to the summary in both files")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -55,21 +56,11 @@ func run(args []string, out io.Writer) error {
 		return fmt.Errorf("reading %s: %w", *file, err)
 	}
 	summary := formatSummary(milestones)
-	updated, err := replaceSummary(text, summary)
-	if err != nil {
-		return fmt.Errorf("reading %s: %w", *file, err)
-	}
-	fmt.Fprint(out, summary)
-	switch {
-	case updated == text:
-		fmt.Fprintf(out, "\nThe summary in %s is up to date.\n", *file)
-	case *write:
-		if err := os.WriteFile(*file, []byte(updated), 0o644); err != nil {
-			return fmt.Errorf("writing the summary: %w", err)
+	fmt.Fprintln(out, summary)
+	for _, name := range []string{*file, *readme} {
+		if err := updateSummary(name, summary, *write, out); err != nil {
+			return err
 		}
-		fmt.Fprintf(out, "\nUpdated the summary in %s.\n", *file)
-	default:
-		fmt.Fprintf(out, "\nThe summary in %s is out of date. Run this again with -w.\n", *file)
 	}
 
 	tests, err := findTests(*sdk)
@@ -80,6 +71,30 @@ func run(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "\n%d of the %d test files in %s are not mentioned yet:\n", len(missing), len(tests), *sdk)
 	for _, test := range missing {
 		fmt.Fprintln(out, "  "+test)
+	}
+	return nil
+}
+
+// updateSummary says whether the file has this summary, and with write it changes the file.
+func updateSummary(name, summary string, write bool, out io.Writer) error {
+	text, err := readFile(name)
+	if err != nil {
+		return err
+	}
+	updated, err := replaceSummary(text, summary)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", name, err)
+	}
+	switch {
+	case updated == text:
+		fmt.Fprintf(out, "The summary in %s is up to date.\n", name)
+	case write:
+		if err := os.WriteFile(name, []byte(updated), 0o644); err != nil {
+			return fmt.Errorf("writing the summary: %w", err)
+		}
+		fmt.Fprintf(out, "Updated the summary in %s.\n", name)
+	default:
+		fmt.Fprintf(out, "The summary in %s is out of date. Run this again with -w.\n", name)
 	}
 	return nil
 }

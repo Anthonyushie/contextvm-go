@@ -2,10 +2,10 @@ package core
 
 // PeerCapabilities records what the other side said it supports.
 type PeerCapabilities struct {
-	Encryption          bool
-	EphemeralEncryption bool
-	OversizedTransfer   bool
-	OpenStream          bool
+	Encryption          bool // it reads gift wraps (CEP-4)
+	EphemeralEncryption bool // it also reads the ephemeral kind (CEP-19)
+	OversizedTransfer   bool // it can put split messages together (CEP-22)
+	OpenStream          bool // it can stream (CEP-41)
 }
 
 // LearnCapabilities reads the capability flags from an event's tags.

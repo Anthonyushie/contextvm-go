@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -250,6 +251,11 @@ func (c *clientConn) send(ctx context.Context, msg jsonrpc.Message) error {
 		}
 		tags = [][]string{{core.TagEvent, requestEvent}}
 	}
+
+	// An event id depends only on our key, the time in seconds, the tags and the content. Another
+	// program with our key can send the same message in the same second, and the server would
+	// ignore the second event as a duplicate. The nonce gives every event its own id.
+	tags = append(tags, []string{core.TagNonce, rand.Text()})
 
 	template := core.NewMessageTemplate(c.opts.ServerPubKey.Hex(), content, tags...)
 	evt, err := signer.Sign(ctx, c.opts.Signer, template)

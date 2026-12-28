@@ -22,7 +22,8 @@ const (
 	TagPubKey     = "p"
 	TagEvent      = "e"
 	TagRelay      = "r"
-	TagCapability = "cap" // pricing (CEP-8)
+	TagCapability = "cap"   // pricing (CEP-8)
+	TagNonce      = "nonce" // random text that makes an event unique; not in the ContextVM spec
 
 	TagName    = "name"
 	TagWebsite = "website"

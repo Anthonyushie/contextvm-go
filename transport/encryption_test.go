@@ -371,8 +371,9 @@ func TestFirstMessageTags(t *testing.T) {
 				toServer := nostr.Tag{"p", server.pubKey.Hex()}
 				for i, want := range []nostr.Tags{append(nostr.Tags{toServer}, tt.want...), {toServer}} {
 					write(t, conn, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping"}`, i))
-					if evt, _ := server.open(t, <-server.events); !reflect.DeepEqual(evt.Tags, want) {
-						t.Errorf("request %d: tags = %v, want %v", i, evt.Tags, want)
+					evt, _ := server.open(t, <-server.events)
+					if tags := withoutNonce(t, evt); !reflect.DeepEqual(tags, want) {
+						t.Errorf("request %d: tags = %v, want %v", i, tags, want)
 					}
 				}
 			})

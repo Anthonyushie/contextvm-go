@@ -32,6 +32,7 @@ Exceptions:
 5. TypeScript tries to publish forever while no relay answers. `ClientTransport` gives up after `ClientOptions.Timeout`, or when the response arrives without a confirmation from the relay.
 6. TypeScript keeps the first event with the server's tags, so a program can also read custom tags. `ServerInfo` returns only the tags that we know: name, about, website, picture and the capabilities.
 7. The TypeScript client chooses its relays when it connects. With us, a program calls `ResolveRelays` first and passes the result on. Without discovery relays, TypeScript asks six public relays that are built in. We only ever contact relays that the program names.
+8. `ClientTransport` adds a tag `["nonce", <random text>]` to every message. The ContextVM spec does not have this tag, and servers ignore it. An event id depends only on the key, the time in seconds, the tags and the content. So without the tag, two programs with the same key that send the same request in the same second send the same event, and the server ignores the second one as a duplicate. With the TypeScript client, this can still happen.
 
 | TypeScript file | Case | Status | Go test | Notes |
 | --- | --- | --- | --- | --- |

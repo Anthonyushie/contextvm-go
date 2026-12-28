@@ -108,6 +108,18 @@ func newTransport(t *testing.T, opts ClientOptions) *ClientTransport {
 	return transport
 }
 
+// withoutNonce returns the tags of a message from the client without its nonce, which has to be
+// the last tag. Every nonce is different, so tests cannot compare it.
+func withoutNonce(t *testing.T, evt nostr.Event) nostr.Tags {
+	t.Helper()
+	last := len(evt.Tags) - 1
+	if last < 0 || len(evt.Tags[last]) != 2 || evt.Tags[last][0] != core.TagNonce || evt.Tags[last][1] == "" {
+		t.Errorf("the message has the tags %v, want a nonce at the end", evt.Tags)
+		return evt.Tags
+	}
+	return evt.Tags[:last]
+}
+
 // connect connects transport and closes the connection when the test ends.
 func connect(t *testing.T, transport *ClientTransport) mcp.Connection {
 	t.Helper()
@@ -394,8 +406,8 @@ func TestClientSends(t *testing.T) {
 			if wrapKind != core.KindGiftWrap || evt.PubKey != clientKey || evt.Content != step.content {
 				t.Errorf("%s: sent %v", step.name, evt)
 			}
-			if !reflect.DeepEqual(evt.Tags, step.wantTags) {
-				t.Errorf("%s: tags = %v, want %v", step.name, evt.Tags, step.wantTags)
+			if tags := withoutNonce(t, evt); !reflect.DeepEqual(tags, step.wantTags) {
+				t.Errorf("%s: tags = %v, want %v", step.name, tags, step.wantTags)
 			}
 		}
 
@@ -720,4 +732,49 @@ func TestClientWithMCPSession(t *testing.T) {
 			t.Errorf("the server received %v, want %v", methods, want)
 		}
 	})
+}
+
+// Two programs with the same key send the same messages in the same second, for example two runs
+// of `cvm-go call`. Both have to get their answer, so the server must not take the messages of
+// the second one for copies.
+func TestClientsSendTheSame(t *testing.T) {
+	call := toolCall(9, "echo", `{"message":"hi"}`)
+	tests := []struct {
+		name       string
+		encryption core.EncryptionMode
+		messages   []string // of each program; the last one is the call
+	}{
+		{name: "plaintext, stateless", encryption: core.EncryptionDisabled, messages: []string{call}},
+		{name: "plaintext, with handshake", encryption: core.EncryptionDisabled, messages: []string{initialize, initialized, call}},
+		{name: "encrypted, stateless", encryption: core.EncryptionOptional, messages: []string{call}},
+		{name: "encrypted, with handshake", encryption: core.EncryptionOptional, messages: []string{initialize, initialized, call}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := memrelay.New()
+				serverOpts := serverOptions(t, pool)
+				serverOpts.Encryption = core.EncryptionOptional
+				_, serverKey := startServer(t, serverOpts)
+				opts := testOptions(t, pool, serverKey)
+				opts.Encryption = tt.encryption
+
+				var programs []mcp.Connection
+				for range 2 {
+					conn := connect(t, newTransport(t, opts))
+					for _, message := range tt.messages {
+						write(t, conn, message)
+						synctest.Wait() // until it is answered; the clock stands still
+					}
+					programs = append(programs, conn)
+				}
+				for i, conn := range programs {
+					got := readAll(t, conn)
+					if want := toolResult(9, "hi"); len(got) == 0 || got[len(got)-1] != want {
+						t.Errorf("program %d received %q, want %s at the end", i+1, got, want)
+					}
+				}
+			})
+		})
+	}
 }

@@ -3,32 +3,19 @@
 package interop
 
 import (
+	"context"
 	"slices"
 	"testing"
 
 	"github.com/Anthonyushie/contextvm-go/core"
 )
 
-func TestGoClientToTSServer_Plain(t *testing.T) {
-	checkGoClient(t, plaintext(), false)
-}
-
-// Without the handshake, the server gets only the requests of the test.
-func TestGoClientToTSServer_Stateless(t *testing.T) {
-	checkGoClient(t, plaintext(), true)
-}
-
-func TestGoClientToTSServer_Encrypted(t *testing.T) {
-	for _, s := range encrypted() {
-		t.Run(s.wrap.String(), func(t *testing.T) { checkGoClient(t, s, false) })
-	}
-}
-
 // checkGoClient uses everything on the TypeScript server, and checks in which form the
-// messages went over the relay.
-func checkGoClient(t *testing.T, s settings, stateless bool) {
+// messages went over the relay. A stateless client skips the handshake, so the server gets
+// only the requests of the test.
+func checkGoClient(ctx context.Context, t *testing.T, s settings, stateless bool) {
 	t.Helper()
-	session, clientTransport, wire := connectGoClient(t, startTSServer(t, s), s, stateless)
+	session, clientTransport, wire := connectGoClient(ctx, t, startTSServer(ctx, t, s), s, stateless)
 
 	wantName := "ts-interop-server"
 	handshake := 3 // server/discover, initialize and notifications/initialized
@@ -43,7 +30,7 @@ func checkGoClient(t *testing.T, s settings, stateless bool) {
 		t.Errorf("connecting sent %d events, want %d", len(sent), handshake)
 	}
 
-	list, err := session.ListTools(t.Context(), nil)
+	list, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
@@ -56,10 +43,10 @@ func checkGoClient(t *testing.T, s settings, stateless bool) {
 	}
 
 	message := `Hello from Go: "quotes", ünïcödé, 日本 and ⚡`
-	if got := callTool(t, session, "echo", map[string]any{"message": message}); got != message {
+	if got := callTool(ctx, t, session, "echo", map[string]any{"message": message}); got != message {
 		t.Errorf("echo = %q, want %q", got, message)
 	}
-	if got := callTool(t, session, "add", map[string]any{"a": 2, "b": 3.5}); got != "5.5" {
+	if got := callTool(ctx, t, session, "add", map[string]any{"a": 2, "b": 3.5}); got != "5.5" {
 		t.Errorf("add = %q, want 5.5", got)
 	}
 

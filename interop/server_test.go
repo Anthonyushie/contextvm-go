@@ -3,6 +3,7 @@
 package interop
 
 import (
+	"context"
 	"slices"
 	"testing"
 
@@ -17,47 +18,40 @@ const (
 	noHandshake   = "contextvm-stateless-client" // our name for a client without a handshake
 )
 
-func TestTSClientToGoServer_Plain(t *testing.T) {
-	checkTSClient(t, plaintext(), fromHandshake)
-}
-
-func TestTSClientToGoServer_Encrypted(t *testing.T) {
-	for _, s := range encrypted() {
-		t.Run(s.wrap.String(), func(t *testing.T) { checkTSClient(t, s, fromHandshake) })
-	}
-}
-
-// A stateless client answers initialize itself, so the server gets no handshake.
-func TestTSClientToGoServer_Stateless(t *testing.T) {
-	checkTSClient(t, plaintext(), noHandshake, "CVM_STATELESS=1")
-}
-
 // The client knows only our npub and a relay to ask for our relay list (kind 10002).
 //
 // Both urls lead to the same relay, but the client gets only the first one. It would also
 // use that one if it found no list. So the second one shows that it read our list.
 func TestTSClientToGoServer_RelayList(t *testing.T) {
 	const discoveryURL, listedURL = relayURL, "ws://127.0.0.1:3334"
+	ctx := caseContext(t)
 	s := plaintext()
-	server := startGoServer(t, s, listedURL)
+	server := startGoServer(ctx, t, s, listedURL)
 	pool := relay.NewNostrPool()
 	defer pool.Close()
-	if err := discovery.PublishRelayList(t.Context(), server.key, pool, []string{listedURL}, []string{discoveryURL}); err != nil {
+	if err := discovery.PublishRelayList(ctx, server.key, pool, []string{listedURL}, []string{discoveryURL}); err != nil {
 		t.Fatalf("PublishRelayList: %v", err)
 	}
 
-	got := runTSClient(t, nip19.EncodeNpub(server.pubKey), s, "CVM_RELAY=", "CVM_DISCOVERY_RELAY="+discoveryURL)
+	got := runTSClient(ctx, t, nip19.EncodeNpub(server.pubKey), s, "CVM_RELAY=", "CVM_DISCOVERY_RELAY="+discoveryURL)
 	checkTSResult(t, server, got, s, fromHandshake)
 	if want := []string{listedURL}; !slices.Equal(got.Relays, want) {
 		t.Errorf("the client used the relays %v, want %v from our relay list", got.Relays, want)
 	}
 }
 
-// checkTSClient runs the TypeScript client against our server and checks the result.
-func checkTSClient(t *testing.T, s settings, wantName string, env ...string) {
+// checkTSClient runs the TypeScript client against our server and checks the result. A
+// stateless client answers initialize itself, so the server gets no handshake.
+func checkTSClient(ctx context.Context, t *testing.T, s settings, stateless bool) {
 	t.Helper()
-	server := startGoServer(t, s, relayURL)
-	got := runTSClient(t, server.pubKey.Hex(), s, env...)
+	wantName := fromHandshake
+	var env []string
+	if stateless {
+		wantName = noHandshake
+		env = []string{"CVM_STATELESS=1"}
+	}
+	server := startGoServer(ctx, t, s, relayURL)
+	got := runTSClient(ctx, t, server.pubKey.Hex(), s, env...)
 	checkTSResult(t, server, got, s, wantName)
 }
 

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
@@ -30,9 +31,18 @@ const (
 	relayAddress = "localhost:3334"
 	relayURL     = "ws://" + relayAddress
 
-	readyTimeout  = 30 * time.Second
-	clientTimeout = time.Minute // for one run of ts/client.mjs
+	// caseTimeout is for one case, with the start of its TypeScript process.
+	caseTimeout = 30 * time.Second
 )
+
+// caseContext returns the context for one case. It ends after caseTimeout, or when the test
+// ends, before its cleanups run.
+func caseContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), caseTimeout)
+	t.Cleanup(cancel)
+	return ctx
+}
 
 // settings are the encryption settings of both sides in one test.
 type settings struct {
@@ -47,13 +57,18 @@ func plaintext() settings {
 	return settings{mode: core.EncryptionDisabled, first: core.KindMessage, others: core.KindMessage}
 }
 
-func encrypted() []settings {
-	return []settings{
-		{core.EncryptionRequired, core.GiftWrapPersistent, core.KindGiftWrap, core.KindGiftWrap},
-		{core.EncryptionRequired, core.GiftWrapEphemeral, core.KindEphemeralGiftWrap, core.KindEphemeralGiftWrap},
-		// The defaults: the client does not know yet what the server supports.
-		{core.EncryptionOptional, core.GiftWrapOptional, core.KindGiftWrap, core.KindEphemeralGiftWrap},
-	}
+func encrypted1059() settings {
+	return settings{core.EncryptionRequired, core.GiftWrapPersistent, core.KindGiftWrap, core.KindGiftWrap}
+}
+
+func encrypted21059() settings {
+	return settings{core.EncryptionRequired, core.GiftWrapEphemeral, core.KindEphemeralGiftWrap, core.KindEphemeralGiftWrap}
+}
+
+// defaults are the settings that both SDKs use when nobody sets any. The client does not know
+// what the server supports until the first answer.
+func defaults() settings {
+	return settings{core.EncryptionOptional, core.GiftWrapOptional, core.KindGiftWrap, core.KindEphemeralGiftWrap}
 }
 
 // env returns the settings for the scripts in ts.
@@ -133,12 +148,12 @@ func requireRelay(t *testing.T) {
 
 // startTSServer starts ts/server.mjs with a new key and returns its public key once
 // it can receive requests. The server stops when the test ends.
-func startTSServer(t *testing.T, s settings) nostr.PubKey {
+func startTSServer(ctx context.Context, t *testing.T, s settings) nostr.PubKey {
 	t.Helper()
 	requireRelay(t)
 	keys := signer.Generate()
 
-	cmd := exec.CommandContext(t.Context(), "node", "ts/server.mjs")
+	cmd := exec.CommandContext(ctx, "node", "ts/server.mjs")
 	cmd.Env = append(os.Environ(),
 		"CVM_SERVER_SK="+keys.SecretHex,
 		"CVM_RELAY="+relayURL,
@@ -172,17 +187,17 @@ func startTSServer(t *testing.T, s settings) nostr.PubKey {
 		}
 		exitErr = cmd.Wait()
 	}()
-	t.Cleanup(func() { <-exited }) // t.Context has ended by now, which stops the server
+	t.Cleanup(func() { <-exited }) // ctx has ended by now, which stops the server
 
 	select {
 	case pubKey := <-ready:
 		if pubKey != keys.PubKeyHex {
 			t.Fatalf("the TypeScript server has public key %s, want %s", pubKey, keys.PubKeyHex)
 		}
+	case <-ctx.Done():
+		t.Fatalf("the TypeScript server was not ready in time: %v", ctx.Err())
 	case <-exited:
 		t.Fatalf("the TypeScript server stopped; it needs Node 22 or newer and `npm ci` in interop/ts: %v", exitErr)
-	case <-time.After(readyTimeout):
-		t.Fatalf("the TypeScript server was not ready within %v", readyTimeout)
 	}
 	pubKey, err := nostr.PubKeyFromHex(keys.PubKeyHex)
 	if err != nil {
@@ -194,7 +209,7 @@ func startTSServer(t *testing.T, s settings) nostr.PubKey {
 // connectGoClient connects an MCP client with a new key to server through our
 // ClientTransport, which it returns too. The session closes when the test ends. The
 // pool shows what the client sent and received.
-func connectGoClient(t *testing.T, server nostr.PubKey, s settings, stateless bool) (*mcp.ClientSession, *transport.ClientTransport, *recordingPool) {
+func connectGoClient(ctx context.Context, t *testing.T, server nostr.PubKey, s settings, stateless bool) (*mcp.ClientSession, *transport.ClientTransport, *recordingPool) {
 	t.Helper()
 	key, err := signer.New(t.Context(), signer.Generate().SecretHex, nil)
 	if err != nil {
@@ -215,7 +230,7 @@ func connectGoClient(t *testing.T, server nostr.PubKey, s settings, stateless bo
 		t.Fatalf("NewClientTransport: %v", err)
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "go-interop-client", Version: "1.0.0"}, nil)
-	session, err := client.Connect(t.Context(), clientTransport, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -224,9 +239,9 @@ func connectGoClient(t *testing.T, server nostr.PubKey, s settings, stateless bo
 }
 
 // callTool calls a tool and returns its result, which must be one text.
-func callTool(t *testing.T, session *mcp.ClientSession, name string, args map[string]any) string {
+func callTool(ctx context.Context, t *testing.T, session *mcp.ClientSession, name string, args map[string]any) string {
 	t.Helper()
-	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
 		t.Fatalf("CallTool %s: %v", name, err)
 	}
@@ -269,7 +284,7 @@ type goServer struct {
 // startGoServer runs our server with a new key on the relay at url. It runs in this
 // process until the test ends, and has the tools that ts/client.mjs calls: echo and
 // add. startGoServer returns once the server can receive requests.
-func startGoServer(t *testing.T, s settings, url string) goServer {
+func startGoServer(ctx context.Context, t *testing.T, s settings, url string) goServer {
 	t.Helper()
 	requireRelay(t)
 	key, err := signer.New(t.Context(), signer.Generate().SecretHex, nil)
@@ -323,9 +338,9 @@ func startGoServer(t *testing.T, s settings, url string) goServer {
 	var runErr error // read it only after ended is closed
 	go func() {
 		defer close(ended)
-		runErr = server.Run(t.Context())
+		runErr = server.Run(ctx)
 	}()
-	t.Cleanup(func() { // t.Context has ended by now, which stops the server
+	t.Cleanup(func() { // ctx has ended by now, which stops the server
 		<-ended
 		if runErr != nil {
 			t.Errorf("Run: %v", runErr)
@@ -335,9 +350,7 @@ func startGoServer(t *testing.T, s settings, url string) goServer {
 	select {
 	case <-pool.live:
 	case <-ended:
-		t.Fatalf("the server stopped: %v", runErr)
-	case <-time.After(readyTimeout):
-		t.Fatalf("the server was not ready within %v", readyTimeout)
+		t.Fatalf("the server stopped before it was ready: %v", errors.Join(ctx.Err(), runErr))
 	}
 	return goServer{key: key, pubKey: pubKey, callers: callers, wire: recorder}
 }
@@ -352,10 +365,8 @@ type tsClientResult struct {
 
 // runTSClient runs ts/client.mjs with a new key against server, an npub or a hex public
 // key. Each env entry has the form "CVM_STATELESS=1" and overrides the defaults.
-func runTSClient(t *testing.T, server string, s settings, env ...string) tsClientResult {
+func runTSClient(ctx context.Context, t *testing.T, server string, s settings, env ...string) tsClientResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), clientTimeout)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, "node", "ts/client.mjs", server)
 	cmd.Env = append(os.Environ(),
 		"CVM_CLIENT_SK="+signer.Generate().SecretHex,
@@ -366,6 +377,9 @@ func runTSClient(t *testing.T, server string, s settings, env ...string) tsClien
 	cmd.Env = append(cmd.Env, env...)
 	cmd.Stderr = t.Output()
 	output, err := cmd.Output()
+	if ctx.Err() != nil {
+		t.Fatalf("the TypeScript client did not finish in time: %v", ctx.Err())
+	}
 	if err != nil {
 		t.Fatalf("the TypeScript client failed; it needs Node 22 or newer and `npm ci` in interop/ts: %v", err)
 	}

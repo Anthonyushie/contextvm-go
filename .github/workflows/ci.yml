@@ -20,3 +20,38 @@ jobs:
         run: go vet ./...
       - name: Test (includes the conformance tests)
         run: go test -race ./...
+
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: interop/ts/package-lock.json
+      # A fixed commit, so that a change in the relay cannot break our CI. Its repository has
+      # no go.sum; -mod=mod lets Go write one.
+      - name: Clone and build the relay
+        run: |
+          git clone https://github.com/ContextVM/contextvm-relay ../contextvm-relay
+          cd ../contextvm-relay
+          git checkout 52a608de09bc2daf399cd4492fe4f9f5fc87fe71
+          go build -mod=mod -o relay .
+      - name: Start the relay and wait for port 3334
+        run: |
+          cd ../contextvm-relay
+          ./relay > relay.log 2>&1 &
+          timeout 30 bash -c 'until (echo > /dev/tcp/localhost/3334) 2> /dev/null; do sleep 0.2; done'
+      - name: Install the TypeScript SDK and cvmi
+        run: npm ci
+        working-directory: interop/ts
+      - name: Interop tests
+        run: go test -tags interop -count=1 -v ./interop/...
+      - name: Show the relay's log
+        if: failure()
+        run: tail -n 200 ../contextvm-relay/relay.log
